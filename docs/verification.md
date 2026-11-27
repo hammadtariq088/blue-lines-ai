@@ -64,3 +64,40 @@ Workspace type checking and linting pass. Eight focused tests pass, including fo
 | Browser | Dashboard startup on 127.0.0.1:3000 is denied by the sandbox. Browser rendering and user flows remain pending. |
 
 To close the release gate, run on a host with outbound Supabase DNS and local ports. Use a designated development Supabase database and two disposable test accounts. Provide the database connection through TEST_DATABASE_URL in that environment. Verify hosted Auth settings and redirects, apply the migrations to the designated database, then run the rollback-based SQL suite. Complete the browser and live CRUD acceptance flows and run the production build and full test suite. Use a checkout with Git metadata to review change status.
+
+## Phase 1 follow-up | 2026-11-27
+
+The developer confirmed that the frontend and backend start, Supabase Auth health responds, both migrations were deployed, four organizations were created, website registration and retrieval work, the dashboard database error was resolved, and both production builds passed on their host. These confirmations are recorded separately from the checks run in this workspace.
+
+| Check | Result in this workspace |
+| --- | --- |
+| Git | Clean at start on master, checkpoint 2f275ed. Local app configuration and Supabase link metadata are ignored by Git. No checkpoint was made because live acceptance remains pending. |
+| Supabase CLI config | CLI 3.4.0 reported the deprecated auth.email.enable_signup field. Changed it to auth.email.enabled with the same true value. The CLI validated the updated TOML with zero warnings or errors. |
+| Auth and session | With a simulated Supabase service, password sign-in wrote session cookies, a new protected dashboard request passed server-side user verification, and logout cleared the cookies and restored the login redirect. Live account and browser checks remain pending. |
+| Org and website CRUD | Twelve in-memory CRUD checks and four cross-tenant API checks passed against simulated upstream data. The developer confirmed live website creation and retrieval. Full persistent CRUD remains pending. |
+| Authorization review | Next.js verifies the user through Supabase on protected requests. Express verifies the bearer token, looks up the caller's profile and organization membership, and uses that token for database requests. Website resource queries include the organization ID. Role assignment is restricted to trusted administration in the deployed migration source. These observations do not certify live grants or role assignments. |
+| Existing profiles and permissions | Reviewed the profile trigger, self-read and display-name grants, membership policy, and platform-admin path in source. Existing hosted profiles and assignments remain unaudited. |
+| PostgreSQL RLS | npm run test:db stopped because TEST_DATABASE_URL is unset. The local CLI also reported that Docker and Podman are unavailable. No test database or disposable accounts were configured. No hosted rows were read or changed. |
+| Regression checks | Lint and type checking passed. Eight focused tests passed. Twelve Supertest cases were blocked by local socket binding restrictions. The hosted Auth probe failed to resolve DNS in this workspace. |
+
+A project operator with approved database access can run these read-only checks to review existing role counts and missing profile or owner records without exporting user details:
+
+```sql
+select count(*) as users_without_profiles
+from auth.users u
+where not exists (select 1 from public.profiles p where p.id = u.id);
+
+select platform_role, count(*) from public.profiles group by platform_role;
+select role, count(*) from public.organization_members group by role;
+
+select count(*) as organizations_without_owners
+from public.organizations o
+where not exists (
+  select 1 from public.organization_members m
+  where m.organization_id = o.id and m.role = 'organization_owner'
+);
+```
+
+Review individual platform admin and organization membership assignments privately against the expected roster. For live acceptance, use two disposable users who own different organizations in a designated test project. In separate browser profiles, verify login, page reload, logout, and protected navigation. Create a test organization and website, confirm persistence after reload, update both, and delete only the test records. Verify that the second account cannot read or mutate those records through the API or Supabase REST. Run the rollback-based SQL suite with TEST_DATABASE_URL pointed at the disposable migrated database. Preserve the four existing business records.
+
+**Phase 2 readiness remains NO** until the live session, persistent CRUD, role audit, and PostgreSQL isolation checks pass.

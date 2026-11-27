@@ -9,4 +9,15 @@
 - Validate all incoming payloads with strict shared schemas. Always scope child-resource queries by organization and ID.
 - Maintain authorization and real database isolation tests when changing access rules.
 - Run npm run typecheck, npm run lint, npm test, npm run build and npm run test:db against a disposable migrated Supabase database. Report blocked checks honestly.
-- Do not commit real .env files or secrets. Generate and commit package-lock.json once dependencies can be installed.
+- Do not commit real .env files or secrets. Keep package-lock.json in sync with dependency changes.
+- Always inspect existing code before changing it. Never rebuild working modules unnecessarily.
+- Use TypeScript for both frontend and backend.
+- Use Supabase as the only database platform and OpenAI as the only AI provider.
+- Do not use n8n, Gemini, Firebase, or Botpress.
+- Preserve organization and website data isolation, and preserve the four existing business records.
+- Never expose API keys or private credentials. Never disable RLS to bypass errors.
+- Use incremental, versioned database migrations. Never modify previously deployed migrations.
+- Do not invent features, statistics, or test results. Use real database data or honest empty states.
+- Test changed functionality before completing a phase. Report external configuration blockers clearly.
+- Do not deploy production changes without approval.
+- Maintain docs/development-progress.md after each phase.
