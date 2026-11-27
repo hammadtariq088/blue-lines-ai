@@ -1,0 +1,8 @@
+-- Intentionally no tenants, users, credentials, or fake metrics.
+-- Register a real user, then create Blue Lines Tech in the dashboard.
+-- Add these initial WordPress website records under the appropriate organization:
+-- Blue Lines Art: https://bluelinesart.com/
+-- Blue Lines Tech: https://bluelinestech.com/
+-- Khoshbu: https://khoshbu.com/
+-- Comeraa: https://comeraa.com/
+-- Separate client organizations can be created without schema changes.

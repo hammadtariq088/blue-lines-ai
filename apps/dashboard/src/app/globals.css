@@ -1,0 +1,8 @@
+@import 'tailwindcss';
+@custom-variant dark (&:is(.dark *));
+:root { --background:#f5f7fb; --foreground:#16243c; --card:#ffffff; --muted:#edf1f8; --muted-foreground:#5c6d87; --border:#dde5f0; --primary:#2459e0; }
+.dark { --background:#0b1220; --foreground:#edf3ff; --card:#121e32; --muted:#1b2a43; --muted-foreground:#a0b1cc; --border:#293b58; --primary:#4275f5; }
+@theme inline { --color-background:var(--background); --color-foreground:var(--foreground); --color-card:var(--card); --color-muted:var(--muted); --color-muted-foreground:var(--muted-foreground); --color-border:var(--border); --color-primary:var(--primary); }
+body { background:var(--background); color:var(--foreground); font-family:Arial,Helvetica,sans-serif; }
+button, a, select { -webkit-tap-highlight-color:transparent; }
+button:not(:disabled),select { cursor:pointer; }
