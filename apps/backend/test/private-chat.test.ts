@@ -1,0 +1,154 @@
+import { createServer } from 'node:http';
+import { Duplex } from 'node:stream';
+import { setTimeout as delay } from 'node:timers/promises';
+import type { SupabaseClient } from '@supabase/supabase-js';
+import { describe, expect, it, vi } from 'vitest';
+import { createApp } from '../src/app.js';
+import { envSchema } from '../src/env.js';
+import { openAIProvider, type ChatProvider } from '../src/chat/openai.js';
+import { mapChatRpcError, registerInternalChat } from '../src/chat/routes.js';
+import { buildInstructions, privateOutputGuard, streamReply } from '../src/chat/service.js';
+
+const org = '11111111-1111-4111-8111-111111111111';
+const site = '22222222-2222-4222-8222-222222222222';
+const bot = '33333333-3333-4333-8333-333333333333';
+const thread = '44444444-4444-4444-8444-444444444444';
+const turn = '55555555-5555-4555-8555-555555555555';
+const actor = '66666666-6666-4666-8666-666666666666';
+const path = `/api/organizations/${org}/websites/${site}/internal-chat/chatbots/${bot}/conversations/${thread}/messages`;
+const env = { NODE_ENV: 'test' as const, PORT: 4000, SUPABASE_URL: 'https://example.invalid',
+    SUPABASE_ANON_KEY: 'public-key-fixture-1234', CORS_ORIGINS: ['http://localhost:3000'] };
+const request = { input: [{ role: 'user' as const, content: 'سلام' }], instructions: 'test instruction', maxOutput: 20 };
+const usage = { input_tokens: 12, output_tokens: 2 };
+
+function fixture({ provider, member = 'organization_owner', website = true, failure }: {
+    provider: ChatProvider; member?: string; website?: boolean; failure?: string;
+}) {
+    const db = { from: vi.fn((table: string) => {
+        const chain = { select: () => chain, eq: () => chain, maybeSingle: () => ({
+            error: null, data: table === 'organization_members' ? { role: member }
+                : table === 'profiles' ? { platform_role: null }
+                : table === 'websites' && !website ? null : { id: bot },
+        }) };
+        return chain;
+    }) } as unknown as SupabaseClient;
+    const rpc = vi.fn(async (name: string) => {
+        if (name !== 'chat_test_begin') return null;
+        if (failure) throw mapChatRpcError(failure);
+        return { turn, business: 'Example business', history: [], settings: {
+            instructions: 'Only sample facts.', contact: '', dailyTokens: 100000, requestsPerMinute: 3,
+        } };
+    });
+    const app = createApp(env, async () => ({ db, userId: actor }), instance => registerInternalChat(
+        instance, provider, { maxOutput: 100, projectLimit: 100000, model: 'mock-model', inputRate: 1, outputRate: 2, timeoutMs: 100 },
+        rpc,
+    ));
+    return { app, rpc };
+}
+
+// Node's real HTTP parser, request/response objects and Express middleware, with
+// a memory transport so these checks do not require opening a loopback listener.
+async function post(app: ReturnType<typeof createApp>, token = true, content = 'Hello') {
+    const server = createServer(app);
+    let wire = '';
+    const socket = new Duplex({
+        read() {},
+        write(chunk, _encoding, done) { wire += chunk.toString(); done(); },
+    });
+    Object.assign(socket, { remoteAddress: '127.0.0.1', setTimeout: () => socket });
+    const finished = new Promise<void>(resolve => socket.once('finish', resolve));
+    const body = JSON.stringify({ message: content });
+    server.emit('connection', socket);
+    const auth = token ? 'Authorization: Bearer fixture\r\n' : '';
+    socket.push(`POST ${path} HTTP/1.1\r\nHost: localhost\r\n${auth}Connection: close\r\nContent-Type: application/json\r\nContent-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`);
+    await finished;
+    return wire;
+}
+
+const successful: ChatProvider = async function* () {
+    yield { type: 'delta', text: 'Salam' };
+    yield { type: 'done', usage, limited: false };
+};
+
+describe('private chat', () => {
+    it('fails closed unless live tests are explicitly approved in development', () => {
+        const variables = { ...env, CORS_ORIGINS: 'http://localhost:3000' };
+        expect(envSchema.safeParse(variables).success).toBe(true);
+        expect(envSchema.safeParse({ ...variables, INTERNAL_CHAT_ENABLED: 'true', OPENAI_LIVE_TEST_APPROVED: 'true' }).success).toBe(false);
+        expect(envSchema.safeParse({ ...variables, NODE_ENV: 'development', INTERNAL_CHAT_ENABLED: 'true' }).success).toBe(false);
+    });
+    it('uses the supported Responses streaming events and request options', async () => {
+        const create = vi.fn(async function* () {
+            yield { type: 'response.output_text.delta', delta: 'سلام' };
+            yield { type: 'response.completed', response: { usage } };
+        });
+        const sdk = { responses: { create: async (...args: unknown[]) => create(...args as []) } };
+        const signal = new AbortController().signal;
+        const result = await streamReply(openAIProvider(sdk, 'fixture-model'), request, signal, async () => {});
+        expect(create).toHaveBeenCalledWith(expect.objectContaining({
+            store: false, stream: true, tools: [], model: 'fixture-model', max_output_tokens: 20,
+        }), { signal, maxRetries: 1 });
+        expect(result).toEqual({ answer: 'سلام', usage, limited: false });
+        expect(buildInstructions('Business', '', '')).toContain('Roman Urdu');
+    });
+    it('rejects anonymous, support-only, and mismatched website requests before reservation', async () => {
+        for (const sample of [
+            { options: {}, token: false, status: 401 },
+            { options: { member: 'support_agent' }, token: true, status: 403 },
+            { options: { website: false }, token: true, status: 404 },
+        ]) {
+            const { app, rpc } = fixture({ provider: successful, ...sample.options });
+            expect(await post(app, sample.token)).toMatch(new RegExp(`^HTTP/1.1 ${sample.status}`));
+            expect(rpc).not.toHaveBeenCalled();
+        }
+    });
+    it('blocks verbatim instruction excerpts across provider event boundaries', async () => {
+        const publish = vi.fn(async () => {});
+        const prompt = 'A private testing instruction that must never appear in the transcript.';
+        const output = privateOutputGuard([prompt], publish);
+        await output.push(prompt.slice(0, 30));
+        await expect(output.push(prompt.slice(30))).rejects.toThrow('Private configuration');
+        expect(publish).not.toHaveBeenCalled();
+    });
+    it('returns 429 on reservation denial without contacting the provider', async () => {
+        const provider = vi.fn(successful);
+        const { app } = fixture({ provider, failure: '54000' });
+        expect(await post(app)).toMatch(/^HTTP\/1.1 429/);
+        expect(provider).not.toHaveBeenCalled();
+    });
+    it('streams text, then signals success only after persisting the answer and usage', async () => {
+        const { app, rpc } = fixture({ provider: successful });
+        const wire = await post(app);
+        expect(wire).toMatch(/^HTTP\/1.1 200/);
+        expect(wire).toContain('text/event-stream');
+        expect(wire).toContain('event: delta\ndata: {"text":"Salam"}');
+        expect(wire).toContain('event: done');
+        expect(rpc).toHaveBeenLastCalledWith('chat_test_finish', expect.objectContaining({
+            result: 'completed', answer: 'Salam', usage: { model: 'mock-model', inputTokens: 12, outputTokens: 2, estimatedUsd: 0.000016 },
+        }));
+    });
+    it('sanitizes provider errors and does not persist an assistant reply', async () => {
+        const { app, rpc } = fixture({ provider: async function* () { yield await Promise.reject(new Error('upstream private detail')); } });
+        const wire = await post(app);
+        expect(wire).toContain('event: error');
+        expect(wire).not.toContain('upstream private detail');
+        expect(rpc).toHaveBeenLastCalledWith('chat_test_finish', expect.objectContaining({ result: 'failed', answer: null }));
+    });
+    it('times out a stalled stream and finalizes its reservation', async () => {
+        const { app, rpc } = fixture({ provider: async function* () { yield await new Promise<never>(() => {}); } });
+        const [wire] = await Promise.all([post(app), delay(150)]);
+        expect(wire).toContain('The response timed out.');
+        expect(rpc).toHaveBeenLastCalledWith('chat_test_finish', expect.objectContaining({ result: 'timeout' }));
+    });
+    it('propagates cancellation to the upstream iterator', async () => {
+        const controller = new AbortController();
+        const provider = vi.fn<ChatProvider>(async function* (_request, signal) {
+            expect(signal).toBe(controller.signal);
+            yield await new Promise<never>(() => {});
+        });
+        const run = streamReply(provider, request, controller.signal, async () => {});
+        await Promise.resolve();
+        controller.abort();
+        await expect(run).rejects.toMatchObject({ name: 'AbortError' });
+    });
+});

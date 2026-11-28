@@ -7,9 +7,8 @@ import { randomUUID } from 'node:crypto';
 import { ZodError } from 'zod';
 import { organizationSchema, websiteSchema, websitePatchSchema, idSchema, type MemberRole } from '@blue-lines/shared';
 import type { Env } from './env.js';
-export class HttpError extends Error {
-    constructor(public status: number, message: string) { super(message); }
-}
+import { HttpError } from './http-error.js';
+export { HttpError } from './http-error.js';
 type Context = {
     db: SupabaseClient;
     userId: string;
@@ -23,7 +22,7 @@ function check(error: {
     if (error)
         throw new HttpError(error.code === '23505' ? 409 : error.code === '42501' ? 403 : 500, error.code === '23505' ? 'Record already exists' : error.code === '42501' ? 'Forbidden' : 'Database operation failed');
 }
-export function createApp(env: Env, authenticate?: Authenticator) {
+export function createApp(env: Env, authenticate?: Authenticator, configureInternalChat?: (app: express.Express) => void) {
     const app = express();
     app.disable('x-powered-by');
     app.use((_req, res, next) => { res.locals.requestId = randomUUID(); res.setHeader('X-Request-ID', res.locals.requestId); next(); });
@@ -124,6 +123,7 @@ export function createApp(env: Env, authenticate?: Authenticator) {
             throw new HttpError(404, 'Website not found');
         res.status(204).end();
     });
+    configureInternalChat?.(app);
     app.use((_req, _res, next) => next(new HttpError(404, 'Not found')));
     app.use((error: unknown, _req: Request, res: Response, _next: NextFunction) => {
         const status = error instanceof ZodError ? 400 : error instanceof HttpError ? error.status : (error as {

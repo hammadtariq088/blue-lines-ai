@@ -1,0 +1,197 @@
+import { once } from 'node:events';
+import type { Express, Response } from 'express';
+import { createClient, type SupabaseClient } from '@supabase/supabase-js';
+import { z } from 'zod';
+import type { Env } from '../env.js';
+import { HttpError } from '../http-error.js';
+import type { ChatProvider } from './openai.js';
+import { buildInstructions, estimateUsage, privateOutputGuard, privatePolicy, streamReply } from './service.js';
+
+const root = '/api/organizations/:organizationId/websites/:websiteId/internal-chat';
+const bots = root + '/chatbots';
+const threads = bots + '/:botId/conversations';
+const uuid = z.uuid();
+const configuration = z.object({
+    name: z.string().trim().min(2).max(120),
+    instructions: z.string().trim().max(3000),
+    contact: z.string().trim().max(240),
+    dailyTokens: z.number().int().min(1000).max(1_000_000),
+    requestsPerMinute: z.number().int().min(1).max(10),
+}).strict();
+const input = z.object({ message: z.string().trim().min(1).max(2000) }).strict();
+const reservationSchema = z.object({
+    turn: uuid, business: z.string(),
+    settings: configuration.omit({ name: true }),
+    history: z.array(z.object({ role: z.enum(['user', 'assistant']), content: z.string().max(4000) })).max(10),
+});
+
+type Scope = { tenant: string; site: string; actor: string };
+type Caller = { db: SupabaseClient; userId: string; role?: string };
+type ChatOptions = { timeoutMs?: number; maxOutput: number; projectLimit: number; model: string; inputRate: number; outputRate: number };
+type Rpc = (name: string, args: Record<string, unknown>) => Promise<unknown>;
+
+function checkDb(error: { code?: string } | null) {
+    if (error) throw new HttpError(503, 'Internal chat data is unavailable');
+}
+
+export function mapChatRpcError(code: string) {
+    if (code === '54000') return new HttpError(429, 'Chat budget, rate, or conversation limit reached');
+    if (code === '55P03') return new HttpError(409, 'A reply is already in progress');
+    if (code === '42501') return new HttpError(403, 'Internal chat access denied');
+    if (code === 'P0002') return new HttpError(404, 'Chatbot or conversation is unavailable');
+    if (code === '22023') return new HttpError(400, 'Invalid chat settings');
+    return new HttpError(503, 'Internal chat data is unavailable');
+}
+
+export function registerInternalChat(app: Express, provider: ChatProvider, options: ChatOptions, rpc: Rpc) {
+    const caller = (res: Response) => res.locals.context as Caller;
+    const scope = (res: Response) => res.locals.chatScope as Scope;
+    app.use(root, async (req, res, next) => {
+        const tenant = uuid.parse(req.params.organizationId);
+        const site = uuid.parse(req.params.websiteId);
+        const { db, userId, role } = caller(res);
+        if (role !== 'organization_owner' && role !== 'organization_admin') {
+            throw new HttpError(403, 'Organization administrator access required');
+        }
+        const { data, error } = await db.from('websites').select('id').eq('organization_id', tenant).eq('id', site).maybeSingle();
+        checkDb(error);
+        if (!data) throw new HttpError(404, 'Website not found');
+        res.locals.chatScope = { tenant, site, actor: userId };
+        next();
+    });
+
+    async function botScope(res: Response, botId: unknown) {
+        const bot = uuid.parse(botId);
+        const s = scope(res);
+        const { data, error } = await caller(res).db.from('chatbots').select('id')
+            .eq('organization_id', s.tenant).eq('website_id', s.site).eq('id', bot).maybeSingle();
+        checkDb(error);
+        if (!data) throw new HttpError(404, 'Chatbot not found');
+        return { ...s, bot };
+    }
+
+    app.get(bots, async (_req, res) => {
+        const s = scope(res);
+        const { data, error } = await caller(res).db.from('chatbots').select('id,name,status')
+            .eq('organization_id', s.tenant).eq('website_id', s.site).order('created_at', { ascending: false }).limit(50);
+        checkDb(error);
+        res.json({ data });
+    });
+    app.post(bots, async (req, res) => {
+        const data = await rpc('chat_test_manage', { ...scope(res), operation: 'create_bot', bot: null, thread: null, payload: configuration.parse(req.body) });
+        res.status(201).json({ data });
+    });
+    app.patch(bots + '/:botId', async (req, res) => {
+        const s = await botScope(res, req.params.botId);
+        const data = await rpc('chat_test_manage', { ...s, operation: 'configure_bot', thread: null, payload: configuration.parse(req.body) });
+        res.json({ data });
+    });
+    app.get(threads, async (req, res) => {
+        const s = await botScope(res, req.params.botId);
+        const { data, error } = await caller(res).db.from('conversations').select('id,status,created_at')
+            .eq('organization_id', s.tenant).eq('chatbot_id', s.bot).eq('internal_user_id', s.actor)
+            .order('created_at', { ascending: false }).limit(20);
+        checkDb(error);
+        res.json({ data });
+    });
+    app.post(threads, async (req, res) => {
+        const s = await botScope(res, req.params.botId);
+        const data = await rpc('chat_test_manage', { ...s, operation: 'create_thread', thread: null, payload: {} });
+        res.status(201).json({ data });
+    });
+    app.patch(threads + '/:threadId/close', async (req, res) => {
+        const s = await botScope(res, req.params.botId);
+        const data = await rpc('chat_test_manage', { ...s, operation: 'close_thread', thread: uuid.parse(req.params.threadId), payload: {} });
+        res.json({ data });
+    });
+    app.get(threads + '/:threadId/messages', async (req, res) => {
+        const s = await botScope(res, req.params.botId);
+        const thread = uuid.parse(req.params.threadId);
+        const { db } = caller(res);
+        const { data: match, error: e } = await db.from('conversations').select('id')
+            .eq('id', thread).eq('organization_id', s.tenant).eq('chatbot_id', s.bot).eq('internal_user_id', s.actor).maybeSingle();
+        checkDb(e);
+        if (!match) throw new HttpError(404, 'Conversation not found');
+        const { data, error } = await db.from('messages').select('id,role,content,created_at')
+            .eq('organization_id', s.tenant).eq('conversation_id', thread).order('created_at').order('id').limit(80);
+        checkDb(error);
+        res.json({ data });
+    });
+    app.post(threads + '/:threadId/messages', async (req, res) => {
+        const { message } = input.parse(req.body);
+        const s = { ...await botScope(res, req.params.botId), thread: uuid.parse(req.params.threadId) };
+        const disconnect = new AbortController();
+        res.once('close', () => disconnect.abort());
+        const raw = await rpc('chat_test_begin', { ...s, message, output_limit: options.maxOutput, project_limit: options.projectLimit });
+        const reservation = reservationSchema.safeParse(raw);
+        if (!reservation.success) throw new HttpError(503, 'Internal chat configuration is unavailable');
+        const { turn, business, history, settings } = reservation.data;
+        const deadline = AbortSignal.timeout(options.timeoutMs ?? 30_000);
+        const signal = AbortSignal.any([disconnect.signal, deadline]);
+        const finish = (result: string, answer: string | null, usage: unknown) =>
+            rpc('chat_test_finish', { ...s, turn, result, answer, usage });
+
+        async function event(name: string, data: unknown) {
+            signal.throwIfAborted();
+            if (!res.write(`event: ${name}\ndata: ${JSON.stringify(data)}\n\n`)) await once(res, 'drain', { signal });
+        }
+
+        let saved = false;
+        let metering: ReturnType<typeof estimateUsage> | { model: string } = { model: options.model };
+        try {
+            if (res.destroyed) disconnect.abort();
+            signal.throwIfAborted();
+            res.set({
+                'Content-Type': 'text/event-stream; charset=utf-8',
+                'Cache-Control': 'no-store, no-transform',
+                'X-Accel-Buffering': 'no',
+            });
+            res.flushHeaders();
+            await event('ready', {});
+            const output = privateOutputGuard([privatePolicy, settings.instructions], text => event('delta', { text }));
+            const result = await streamReply(provider, {
+                instructions: buildInstructions(business, settings.instructions, settings.contact),
+                input: [...history, { role: 'user', content: message }],
+                maxOutput: options.maxOutput,
+            }, signal, output.push);
+            metering = estimateUsage(result.usage, options.model, options.inputRate, options.outputRate);
+            await finish('completed', result.answer, metering);
+            saved = true;
+            await output.flush();
+            await event('done', { limited: result.limited });
+        } catch {
+            const failure = disconnect.signal.aborted ? 'cancelled' : deadline.aborted ? 'timeout' : 'failed';
+            if (!saved) {
+                // Reservations remain charged if finalization fails. Never retry a generated reply.
+                await finish(failure, null, metering).catch(() => {});
+            }
+            if (!res.destroyed && res.headersSent) {
+                res.write(`event: error\ndata: ${JSON.stringify({
+                    message: failure === 'timeout' ? 'The response timed out.' : 'The reply could not be saved or completed.',
+                })}\n\n`);
+            }
+        } finally {
+            res.end();
+        }
+    });
+}
+
+export function createInternalChat(env: Env, provider: ChatProvider) {
+    if (env.INTERNAL_CHAT_ENABLED !== 'true' || env.NODE_ENV !== 'development' || env.OPENAI_LIVE_TEST_APPROVED !== 'true'
+        || !env.SUPABASE_CHAT_RPC_SERVICE_KEY || !env.OPENAI_CHAT_MODEL || !env.OPENAI_MAX_OUTPUT_TOKENS
+        || !env.OPENAI_DAILY_TOKEN_BUDGET || !env.OPENAI_INPUT_USD_PER_MILLION || !env.OPENAI_OUTPUT_USD_PER_MILLION) {
+        throw new Error('Private chat is not enabled with an approved budget');
+    }
+    const db = createClient(env.SUPABASE_URL, env.SUPABASE_CHAT_RPC_SERVICE_KEY, {
+        auth: { persistSession: false, autoRefreshToken: false },
+        global: { fetch: (resource, init) => fetch(resource, { ...init, signal: AbortSignal.timeout(5000) }) },
+    });
+    return (app: Express) => registerInternalChat(app, provider, {
+        maxOutput: env.OPENAI_MAX_OUTPUT_TOKENS!, model: env.OPENAI_CHAT_MODEL!,
+        projectLimit: env.OPENAI_DAILY_TOKEN_BUDGET!, inputRate: env.OPENAI_INPUT_USD_PER_MILLION!, outputRate: env.OPENAI_OUTPUT_USD_PER_MILLION!,
+    }, async (name, args) => {
+        const { data, error } = await db.rpc(name, args);
+        if (error) throw mapChatRpcError(error.code);
+        return data;
+    });
+}

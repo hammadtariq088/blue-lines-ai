@@ -5,6 +5,7 @@ import { Building2, Globe2, Activity, BarChart3, Plug, CalendarDays } from 'luci
 import { Button } from './ui/button';
 import { Empty, LoadError, PageHeading, Skeleton, panel } from './dashboard-ui';
 import { useWorkspace } from './workspace-context';
+import { RegistrationChart } from './registration-chart';
 import { registrationMonths } from '@/lib/dashboard-data';
 
 export function Overview({ analytics = false }: { analytics?: boolean }) {
@@ -17,7 +18,6 @@ export function Overview({ analytics = false }: { analytics?: boolean }) {
     const sites = w.website ? [w.website] : w.websites;
     const scope = w.website?.name ?? w.organization?.name ?? 'Workspace';
     const months = registrationMonths(sites, new Date());
-    const maxCount = Math.max(1, ...months.map(month => month.count));
     return <>
         <PageHeading title={analytics ? 'Analytics' : 'Overview'} description={analytics ? 'Track website registrations for the selected scope.' : 'Monitor your organizations and registered websites in one place.'}
             action={<Button asChild variant="outline"><Link href="/websites"><Globe2 size={16}/>Website directory</Link></Button>}/>
@@ -41,14 +41,7 @@ export function Overview({ analytics = false }: { analytics?: boolean }) {
             <section className={`${panel} min-w-0 p-5 sm:p-6`}>
                 <div className="flex flex-wrap items-center justify-between gap-2"><h2 className="font-semibold">Website registrations</h2><span className="flex items-center gap-1.5 text-xs text-muted-foreground"><CalendarDays size={14} aria-hidden="true"/>Last 6 calendar months · UTC</span></div>
                 <p className="mt-2 text-sm text-muted-foreground">Creation dates of websites currently shown in this scope.</p>
-                {months.some(m => m.count > 0) ? <ol className="mt-6 grid grid-cols-6 gap-1 sm:gap-3" aria-label="Registrations by month">
-                    {months.map(m => <li key={m.key} className="flex min-w-0 flex-col items-center justify-end gap-2">
-                        <div className="flex h-32 w-full flex-col items-center justify-end gap-1 rounded-t-lg bg-muted/50 px-1" aria-hidden="true">
-                            <span className="text-xs font-semibold">{m.count}</span>
-                            <span className="w-full max-w-10 rounded-t-md bg-primary" style={{ height: `${m.count / maxCount * 76}%` }}/>
-                        </div><span className="text-xs text-muted-foreground">{m.label}<span className="sr-only">: {m.count} registrations</span></span>
-                    </li>)}
-                </ol> : <Empty icon={BarChart3} title="No registrations in this period" description="Registered websites with creation dates in this period will appear here."/>}
+                {months.some(m => m.count > 0) ? <RegistrationChart months={months}/> : <Empty icon={BarChart3} title="No registrations in this period" description="Registered websites with creation dates in this period will appear here."/>}
             </section>
             <section className={`${panel} min-w-0 p-5 sm:p-6`}>
                 <h2 className="font-semibold">{analytics ? 'Runtime metrics' : 'Recently registered'}</h2>
