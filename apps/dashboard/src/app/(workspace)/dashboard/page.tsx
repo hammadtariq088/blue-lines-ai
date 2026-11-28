@@ -1,2 +1,5 @@
-import { Workspace } from '@/components/workspace';
-export default function Page() { return <Workspace view='dashboard'/>; }
+import { Overview } from '@/components/overview';
+
+export default function Page() {
+    return <Overview/>;
+}

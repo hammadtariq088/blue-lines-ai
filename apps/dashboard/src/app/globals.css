@@ -6,3 +6,22 @@
 body { background:var(--background); color:var(--foreground); font-family:Arial,Helvetica,sans-serif; }
 button, a, select { -webkit-tap-highlight-color:transparent; }
 button:not(:disabled),select { cursor:pointer; }
+
+body { font-family: ui-sans-serif, system-ui, sans-serif; }
+:focus-visible { outline: 2px solid var(--primary); outline-offset: 3px; }
+.scope-select { display: flex; min-width: 0; align-items: center; gap: .55rem; padding: 0 .7rem; border: 1px solid var(--border); border-radius: .6rem; min-height: 2.5rem; color: var(--muted-foreground); }
+.scope-select select { appearance: none; min-width: 0; flex: 1; max-width: 14rem; color: var(--foreground); background: var(--card); padding: .4rem .15rem; font-size: .875rem; }
+.workspace-hero {
+  position: relative;
+  overflow: hidden;
+  isolation: isolate;
+  background: linear-gradient(115deg, #142956, #1d4491 64%, #245ed0);
+}
+.workspace-hero::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  background: repeating-radial-gradient(ellipse at 89% 113%, transparent 0 25px, #b0cdff24 26px 27px, transparent 28px 49px);
+  mask-image: linear-gradient(to right, transparent 30%, black 78%);
+}

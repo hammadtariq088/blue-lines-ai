@@ -1,7 +1,7 @@
 # Blue Lines AI engineering rules
 
 - Preserve the npm workspaces and the requested Next.js/Express/Supabase stack.
-- Phase 1 is the current boundary. Do not activate AI, crawling, widgets, billing, WooCommerce, or WordPress connections without a new request.
+- Phase 2 is limited to the premium admin dashboard. Do not activate AI, crawling, widgets, billing, WooCommerce, or WordPress connections without a new request.
 - Tenant tables require organization_id, RLS, and composite foreign keys for tenant-owned parents.
 - Use the caller's verified Supabase token for API database operations. Never use service-role credentials to simplify CRUD.
 - Only trusted SQL administration may assign platform administrators or organization memberships in Phase 1.

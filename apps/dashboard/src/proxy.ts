@@ -16,4 +16,4 @@ export async function proxy(request: NextRequest) {
     response.headers.set('Cache-Control', 'private, no-store');
     return response;
 }
-export const config = { matcher: ['/dashboard/:path*', '/organizations/:path*', '/websites/:path*', '/chatbots/:path*', '/settings/:path*'] };
+export const config = { matcher: ['/dashboard/:path*', '/organizations/:path*', '/websites/:path*', '/chatbots/:path*', '/knowledge-base/:path*', '/conversations/:path*', '/leads/:path*', '/analytics/:path*', '/integrations/:path*', '/settings/:path*'] };
