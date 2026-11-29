@@ -54,3 +54,7 @@ SDK reference: [OpenAI Responses streaming](https://github.com/openai/openai-nod
 ## Phase 4 private knowledge and retrieval
 
 See [Knowledge base and private ingestion](knowledge-base.md) for source endpoints, opt-in flags, the single-job worker command, and scoped retrieval. The official OpenAI SDK is installed and imported directly by the backend in Phase 4. The Phase 3 note above about a missing SDK tarball describes the earlier workspace state.
+
+## Phase 5 private chatbot configuration
+
+See [Chatbot builder](chatbot-builder.md) for the authenticated authoring endpoints, optimistic revisions, snapshot publication, and the separate private AI test workflow. Publication has no public runtime or installation side effect.

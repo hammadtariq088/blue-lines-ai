@@ -1,3 +1,4 @@
+import { registerBuilder } from './builder/routes.js';
 import { createApp } from './app.js';
 import { readEnv } from './env.js';
 import { createInternalChat } from './chat/routes.js';
@@ -21,6 +22,7 @@ if (knowledge && openAI && env.KNOWLEDGE_RAG_ENABLED === 'true') {
 }
 const internal = openAI ? createInternalChat(env, createOpenAIProvider(env, openAI), retrieval) : undefined;
 const app = createApp(env, undefined, instance => {
+    registerBuilder(instance, privateChat);
     internal?.(instance);
     if (knowledge) registerKnowledge(instance, knowledge, {
         ingestion: env.KNOWLEDGE_INGESTION_ENABLED === 'true', crawl: env.KNOWLEDGE_CRAWL_ENABLED === 'true',

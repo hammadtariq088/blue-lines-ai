@@ -1,3 +1,4 @@
+import { language, personality } from '@blue-lines/shared';
 import { once } from 'node:events';
 import type { Express, Response } from 'express';
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
@@ -22,7 +23,10 @@ const configuration = z.object({
 const input = z.object({ message: z.string().trim().min(1).max(2000) }).strict();
 const reservationSchema = z.object({
     turn: uuid, business: z.string(),
-    settings: configuration.omit({ name: true }),
+    settings: configuration.omit({ name: true }).extend({
+        language: language.optional(), personality: personality.optional(),
+        supportMessage: z.string().max(320).optional(),
+    }),
     history: z.array(z.object({ role: z.enum(['user', 'assistant']), content: z.string().max(4000) })).max(10),
 });
 
@@ -151,7 +155,7 @@ export function registerInternalChat(app: Express, provider: ChatProvider, optio
             await event('ready', {});
             const evidence = retrieve ? await retrieve(s, message, signal) : undefined;
             if (evidence && !evidence.citations.length) {
-                const answer = noKnowledgeReply(message, settings.contact);
+                const answer = noKnowledgeReply(message, settings.contact || settings.supportMessage || '', settings.language);
                 await finish('completed', answer, { model: options.model, inputTokens: 0, outputTokens: 0, estimatedUsd: 0 });
                 saved = true;
                 await event('delta', { text: answer });
@@ -160,7 +164,7 @@ export function registerInternalChat(app: Express, provider: ChatProvider, optio
             }
             const output = privateOutputGuard([privatePolicy, settings.instructions], text => event('delta', { text }));
             const result = await streamReply(provider, {
-                instructions: buildInstructions(business, settings.instructions, settings.contact) + (evidence ? "\n" + evidence.instructions : ""),
+                instructions: buildInstructions(business, settings.instructions, settings.contact, settings) + (evidence ? "\n" + evidence.instructions : ""),
                 input: [...history, { role: 'user', content: evidence?.input ?? message }],
                 maxOutput: options.maxOutput,
             }, signal, output.push);

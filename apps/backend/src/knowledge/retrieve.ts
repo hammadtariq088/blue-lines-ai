@@ -41,11 +41,11 @@ export function createRetrieval(store: Pick<KnowledgeStore, 'rpc'>, meter: Pick<
     };
 }
 
-export function noKnowledgeReply(query: string, contact: string) {
-    if (/\p{Script=Arabic}/u.test(query)) {
+export function noKnowledgeReply(query: string, contact: string, fallback?: 'en' | 'ur' | 'ur-Latn') {
+    if (/\p{Script=Arabic}/u.test(query) || (fallback === 'ur' && !/\p{Script=Latin}/u.test(query))) {
         return 'اس سوال کے لیے میرے پاس کافی مستند معلومات نہیں ہیں۔ براہِ کرم کاروبار کی ٹیم سے رابطہ کریں۔' + (contact ? ` ${contact}` : '');
     }
-    if (/\b(?:salam|kya|hai|hain|kaise|kitna|kitni|chahiye|mujhe|aap|batao|madad)\b/i.test(query)) {
+    if (/\b(?:salam|kya|hai|hain|kaise|kitna|kitni|chahiye|mujhe|aap|batao|madad)\b/i.test(query) || (fallback === 'ur-Latn' && !/\p{Script=Latin}/u.test(query))) {
         return 'Is sawal ke liye mere paas kafi tasdeeq shuda maloomat nahin hain. Barah-e-karam business ki team se rabta karein.' + (contact ? ` ${contact}` : '');
     }
     return 'I don’t have enough verified information to answer this. Please contact the business team for help.' + (contact ? ` ${contact}` : ' Use the contact page on the business website.');

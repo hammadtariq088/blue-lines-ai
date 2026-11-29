@@ -1,5 +1,5 @@
-import { ChatTesting } from '@/components/chat-testing';
+import { ChatbotBuilder } from '@/components/chatbot-builder';
 
 export default function Page() {
-    return <ChatTesting/>;
+    return <ChatbotBuilder/>;
 }

@@ -7,6 +7,7 @@ import { randomUUID } from 'node:crypto';
 import { ZodError } from 'zod';
 import { organizationSchema, websiteSchema, websitePatchSchema, idSchema, type MemberRole } from '@blue-lines/shared';
 import type { Env } from './env.js';
+import { isBuilderPath } from './builder/routes.js';
 import { HttpError } from './http-error.js';
 export { HttpError } from './http-error.js';
 type Context = {
@@ -33,7 +34,8 @@ export function createApp(env: Env, authenticate?: Authenticator, configureInter
             else
                 cb(new HttpError(403, 'Origin is not allowed'));
         }, methods: ['GET', 'POST', 'PATCH', 'DELETE', 'OPTIONS'], allowedHeaders: ['Authorization', 'Content-Type'] }));
-    app.use(express.json({ limit: '32kb' }));
+    const json = express.json({ limit: '32kb' });
+    app.use((req, res, next) => isBuilderPath(req.path) ? next() : json(req, res, next));
     app.get('/health', (_req, res) => res.json({ status: 'ok', service: 'blue-lines-ai-api' }));
     app.use('/api', rateLimit({ windowMs: 60000, limit: 120, standardHeaders: 'draft-8', legacyHeaders: false, message: { error: { message: 'Too many requests' } } }));
     app.use('/api', async (req, res, next) => {
