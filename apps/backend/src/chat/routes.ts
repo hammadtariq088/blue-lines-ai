@@ -4,6 +4,7 @@ import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import { z } from 'zod';
 import type { Env } from '../env.js';
 import { HttpError } from '../http-error.js';
+import { noKnowledgeReply, type Retrieve } from '../knowledge/retrieve.js';
 import type { ChatProvider } from './openai.js';
 import { buildInstructions, estimateUsage, privateOutputGuard, privatePolicy, streamReply } from './service.js';
 
@@ -43,7 +44,7 @@ export function mapChatRpcError(code: string) {
     return new HttpError(503, 'Internal chat data is unavailable');
 }
 
-export function registerInternalChat(app: Express, provider: ChatProvider, options: ChatOptions, rpc: Rpc) {
+export function registerInternalChat(app: Express, provider: ChatProvider, options: ChatOptions, rpc: Rpc, retrieve?: Retrieve) {
     const caller = (res: Response) => res.locals.context as Caller;
     const scope = (res: Response) => res.locals.chatScope as Scope;
     app.use(root, async (req, res, next) => {
@@ -112,7 +113,7 @@ export function registerInternalChat(app: Express, provider: ChatProvider, optio
             .eq('id', thread).eq('organization_id', s.tenant).eq('chatbot_id', s.bot).eq('internal_user_id', s.actor).maybeSingle();
         checkDb(e);
         if (!match) throw new HttpError(404, 'Conversation not found');
-        const { data, error } = await db.from('messages').select('id,role,content,created_at')
+        const { data, error } = await db.from('messages').select(retrieve ? 'id,role,content,created_at,citations' : 'id,role,content,created_at')
             .eq('organization_id', s.tenant).eq('conversation_id', thread).order('created_at').order('id').limit(80);
         checkDb(error);
         res.json({ data });
@@ -148,14 +149,23 @@ export function registerInternalChat(app: Express, provider: ChatProvider, optio
             });
             res.flushHeaders();
             await event('ready', {});
+            const evidence = retrieve ? await retrieve(s, message, signal) : undefined;
+            if (evidence && !evidence.citations.length) {
+                const answer = noKnowledgeReply(message, settings.contact);
+                await finish('completed', answer, { model: options.model, inputTokens: 0, outputTokens: 0, estimatedUsd: 0 });
+                saved = true;
+                await event('delta', { text: answer });
+                await event('done', { limited: false });
+                return;
+            }
             const output = privateOutputGuard([privatePolicy, settings.instructions], text => event('delta', { text }));
             const result = await streamReply(provider, {
-                instructions: buildInstructions(business, settings.instructions, settings.contact),
-                input: [...history, { role: 'user', content: message }],
+                instructions: buildInstructions(business, settings.instructions, settings.contact) + (evidence ? "\n" + evidence.instructions : ""),
+                input: [...history, { role: 'user', content: evidence?.input ?? message }],
                 maxOutput: options.maxOutput,
             }, signal, output.push);
             metering = estimateUsage(result.usage, options.model, options.inputRate, options.outputRate);
-            await finish('completed', result.answer, metering);
+            await finish('completed', result.answer, { ...metering, ...(evidence ? { citations: evidence.citations } : {}) });
             saved = true;
             await output.flush();
             await event('done', { limited: result.limited });
@@ -176,7 +186,7 @@ export function registerInternalChat(app: Express, provider: ChatProvider, optio
     });
 }
 
-export function createInternalChat(env: Env, provider: ChatProvider) {
+export function createInternalChat(env: Env, provider: ChatProvider, retrieve?: Retrieve) {
     if (env.INTERNAL_CHAT_ENABLED !== 'true' || env.NODE_ENV !== 'development' || env.OPENAI_LIVE_TEST_APPROVED !== 'true'
         || !env.SUPABASE_CHAT_RPC_SERVICE_KEY || !env.OPENAI_CHAT_MODEL || !env.OPENAI_MAX_OUTPUT_TOKENS
         || !env.OPENAI_DAILY_TOKEN_BUDGET || !env.OPENAI_INPUT_USD_PER_MILLION || !env.OPENAI_OUTPUT_USD_PER_MILLION) {
@@ -193,5 +203,5 @@ export function createInternalChat(env: Env, provider: ChatProvider) {
         const { data, error } = await db.rpc(name, args);
         if (error) throw mapChatRpcError(error.code);
         return data;
-    });
+    }, retrieve);
 }

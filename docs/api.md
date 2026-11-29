@@ -50,3 +50,7 @@ HTTP 409 signals a reply already in progress. HTTP 429 signals a rate, reserved-
 5. After the developer approves live testing and the budget, set `INTERNAL_CHAT_ENABLED=true` and `OPENAI_LIVE_TEST_APPROVED=true` with `NODE_ENV=development`. Also apply an appropriate spend limit or alert on the OpenAI development project. Use disposable users and sample conversations. Open the dashboard, select an organization and website, then use **Chatbots**.
 
 SDK reference: [OpenAI Responses streaming](https://github.com/openai/openai-node/blob/main/docs/streaming.md), [client configuration](https://github.com/openai/openai-node/blob/main/docs/configuration.md).
+
+## Phase 4 private knowledge and retrieval
+
+See [Knowledge base and private ingestion](knowledge-base.md) for source endpoints, opt-in flags, the single-job worker command, and scoped retrieval. The official OpenAI SDK is installed and imported directly by the backend in Phase 4. The Phase 3 note above about a missing SDK tarball describes the earlier workspace state.

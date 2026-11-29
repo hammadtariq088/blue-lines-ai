@@ -7,6 +7,7 @@ import { createApp } from '../src/app.js';
 import { envSchema } from '../src/env.js';
 import { openAIProvider, type ChatProvider } from '../src/chat/openai.js';
 import { mapChatRpcError, registerInternalChat } from '../src/chat/routes.js';
+import type { Retrieve } from '../src/knowledge/retrieve.js';
 import { buildInstructions, privateOutputGuard, streamReply } from '../src/chat/service.js';
 
 const org = '11111111-1111-4111-8111-111111111111';
@@ -21,8 +22,8 @@ const env = { NODE_ENV: 'test' as const, PORT: 4000, SUPABASE_URL: 'https://exam
 const request = { input: [{ role: 'user' as const, content: 'سلام' }], instructions: 'test instruction', maxOutput: 20 };
 const usage = { input_tokens: 12, output_tokens: 2 };
 
-function fixture({ provider, member = 'organization_owner', website = true, failure }: {
-    provider: ChatProvider; member?: string; website?: boolean; failure?: string;
+function fixture({ provider, member = 'organization_owner', website = true, failure, retrieve }: {
+    provider: ChatProvider; member?: string; website?: boolean; failure?: string; retrieve?: Retrieve;
 }) {
     const db = { from: vi.fn((table: string) => {
         const chain = { select: () => chain, eq: () => chain, maybeSingle: () => ({
@@ -41,7 +42,7 @@ function fixture({ provider, member = 'organization_owner', website = true, fail
     });
     const app = createApp(env, async () => ({ db, userId: actor }), instance => registerInternalChat(
         instance, provider, { maxOutput: 100, projectLimit: 100000, model: 'mock-model', inputRate: 1, outputRate: 2, timeoutMs: 100 },
-        rpc,
+        rpc, retrieve,
     ));
     return { app, rpc };
 }
@@ -127,6 +128,34 @@ describe('private chat', () => {
             result: 'completed', answer: 'Salam', usage: { model: 'mock-model', inputTokens: 12, outputTokens: 2, estimatedUsd: 0.000016 },
         }));
     });
+    it('grounds a private reply in scoped references and persists source citations', async () => {
+        const citations = [{ id: 1, title: 'Contact', url: 'https://example.org/contact' }];
+        const retrieve = vi.fn<Retrieve>().mockResolvedValue({ instructions: 'Trusted rules only', input: 'Untrusted reference text', citations });
+        const provider = vi.fn(successful);
+        const { app, rpc } = fixture({ provider, retrieve });
+        expect(await post(app)).toContain('event: done');
+        expect(retrieve).toHaveBeenCalledWith({ tenant: org, site, actor, bot, thread }, 'Hello', expect.anything());
+        expect(provider).toHaveBeenCalledWith(expect.objectContaining({
+            instructions: expect.stringContaining('Trusted rules only'),
+            input: [{ role: 'user', content: 'Untrusted reference text' }],
+        }), expect.anything());
+        expect(rpc).toHaveBeenLastCalledWith('chat_test_finish', expect.objectContaining({
+            usage: expect.objectContaining({ citations }),
+        }));
+    });
+
+    it('offers a human handoff without generation when retrieval finds no evidence', async () => {
+        const provider = vi.fn(successful);
+        const { app, rpc } = fixture({ provider, retrieve: async () => ({ instructions: '', citations: [] }) });
+        const wire = await post(app);
+        expect(wire).toContain('contact the business team');
+        expect(wire).toContain('event: done');
+        expect(provider).not.toHaveBeenCalled();
+        expect(rpc).toHaveBeenLastCalledWith('chat_test_finish', expect.objectContaining({
+            usage: expect.objectContaining({ inputTokens: 0, outputTokens: 0 }),
+        }));
+    });
+
     it('sanitizes provider errors and does not persist an assistant reply', async () => {
         const { app, rpc } = fixture({ provider: async function* () { yield await Promise.reject(new Error('upstream private detail')); } });
         const wire = await post(app);

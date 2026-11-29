@@ -11,13 +11,18 @@ import { useWorkspace } from './workspace-context';
 
 type BotRow = { id: string; name: string; status: string };
 type Thread = { id: string; status: 'open' | 'closed'; created_at: string };
-type Message = { id: string; role: 'user' | 'assistant'; content: string };
+type Message = { id: string; role: 'user' | 'assistant'; content: string; citations?: { id: number; title: string; url: string | null }[] };
 const errorText = (error: unknown) => error instanceof Error ? error.message : 'Chat testing is unavailable.';
 
-function MessageBubble({ role, text }: { role: Message['role']; text: string }) {
+function MessageBubble({ role, text, citations }: { role: Message['role']; text: string; citations?: Message['citations'] }) {
     return <article className={`rounded-xl p-3 ${role === 'user' ? 'bg-primary/10' : 'bg-muted'}`}>
         <p className="mb-1 text-xs font-semibold text-muted-foreground">{role === 'user' ? 'You' : 'Assistant'}</p>
         <p dir="auto" className="whitespace-pre-wrap break-words text-sm">{text}</p>
+        {!!citations?.length && <ul aria-label="Retrieved sources" className="mt-2 space-y-1 text-xs">
+            {citations.map(source => <li key={source.id}>[{source.id}] {source.url?.startsWith('https://')
+                ? <a href={source.url} target="_blank" rel="noopener noreferrer" className="text-primary underline">{source.title}</a>
+                : source.title}</li>)}
+        </ul>}
     </article>;
 }
 
@@ -78,7 +83,7 @@ function Transcript({ path, thread }: { path: string; thread: Thread }) {
         <p className="mt-1 text-sm text-muted-foreground">Private to your account in this organization.</p>
         <div className="my-4 max-h-[420px] space-y-3 overflow-y-auto" aria-label="Messages">
             {!rows && !error && <Skeleton label="Loading messages"/>}
-            {rows?.map(row => <MessageBubble key={row.id} role={row.role} text={row.content}/>)}
+            {rows?.map(row => <MessageBubble key={row.id} role={row.role} text={row.content} citations={row.citations}/>)}
             {pendingMessage && <MessageBubble role="user" text={pendingMessage}/>}
             {partial && <MessageBubble role="assistant" text={partial}/>}
             {rows?.length === 0 && !pendingMessage && <p className="py-4 text-sm text-muted-foreground">Send a message in English, Urdu, or Roman Urdu.</p>}

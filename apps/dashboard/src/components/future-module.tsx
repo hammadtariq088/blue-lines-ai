@@ -1,6 +1,6 @@
 'use client';
 
-import { Bot, BookOpen, ContactRound, Inbox, MessageSquare, Plug, Globe2 } from 'lucide-react';
+import { Bot, ContactRound, Inbox, MessageSquare, Plug, Globe2 } from 'lucide-react';
 import Link from 'next/link';
 import { Empty, PageHeading, panel } from './dashboard-ui';
 import { Button } from './ui/button';
@@ -8,7 +8,6 @@ import { useWorkspace } from './workspace-context';
 
 const modules = {
     chatbots: { title: 'Chatbots', description: 'Review assistant configuration for your websites.', empty: 'Chatbot management is not configured', detail: 'Assistant creation and runtime configuration will be available in a future phase.', icon: Bot },
-    'knowledge-base': { title: 'Knowledge Base', description: 'Organize the sources your assistants can reference.', empty: 'Knowledge ingestion is not configured', detail: 'Sources and documents will appear here when ingestion is available.', icon: BookOpen },
     leads: { title: 'Leads', description: 'Review contacts collected by your website assistants.', empty: 'Lead capture is not configured', detail: 'Captured contacts will appear here when a chatbot starts collecting leads.', icon: ContactRound },
     conversations: { title: 'Conversations', description: 'Review conversations across your website assistants.', empty: 'Inbox not configured', detail: 'Conversation history will appear here when the chatbot runtime is enabled.', icon: Inbox },
     integrations: { title: 'Integrations', description: 'Review connection status for your workspace.', empty: 'Integrations are not configured', detail: 'Connections will appear here as they become available.', icon: Plug },

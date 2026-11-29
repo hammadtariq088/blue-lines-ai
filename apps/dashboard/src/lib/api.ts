@@ -4,8 +4,11 @@ import { publicEnv } from './env';
 export async function apiFetch(path: string, options: RequestInit = {}) {
     const { data: { session } } = await browserClient().auth.getSession();
     if (!session) throw new Error('Your session has expired. Please sign in again.');
+    const headers = new Headers(options.headers);
+    headers.set('Authorization', `Bearer ${session.access_token}`);
+    if (!headers.has('Content-Type')) headers.set('Content-Type', 'application/json');
     const response = await fetch(`${publicEnv().api}/api${path}`, {
-        ...options, headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${session.access_token}` },
+        ...options, headers,
         cache: 'no-store',
     });
     if (!response.ok) {

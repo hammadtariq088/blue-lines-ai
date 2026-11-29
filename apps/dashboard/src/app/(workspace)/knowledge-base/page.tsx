@@ -1,5 +1,5 @@
-import { FutureModule } from '@/components/future-module';
+import { KnowledgeManagement } from '@/components/knowledge-management';
 
 export default function Page() {
-    return <FutureModule module="knowledge-base"/>;
+    return <KnowledgeManagement/>;
 }

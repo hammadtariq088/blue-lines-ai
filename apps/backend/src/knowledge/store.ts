@@ -1,0 +1,117 @@
+import { createClient } from '@supabase/supabase-js';
+import { z } from 'zod';
+import { EMBEDDING_DIMENSIONS, type EmbedProvider } from '../chat/openai.js';
+import type { Env } from '../env.js';
+import { HttpError } from '../http-error.js';
+import { MAX_FILE_BYTES } from './content.js';
+
+const bucket = 'knowledge-documents';
+const storagePath = z.string().regex(/^[0-9a-f-]{36}\/[0-9a-f-]{36}\/[0-9a-f-]{36}\.(?:pdf|txt)$/i);
+export type KnowledgeScope = { tenant: string; site: string; actor: string };
+export type EmbedScope = KnowledgeScope & { bot: string; thread?: string; job?: string; run?: string };
+
+export function knowledgeRpcError(code: string) {
+    switch (code) {
+        case '42501': return new HttpError(403, 'Knowledge access denied');
+        case 'P0002': return new HttpError(404, 'Knowledge item unavailable');
+        case '55P03': return new HttpError(409, 'The job is already queued, running, or cancelled');
+        case '54000': return new HttpError(429, 'Knowledge or token budget limit reached');
+        case '22023': return new HttpError(400, 'Invalid knowledge source or chatbot configuration');
+        default: return new HttpError(503, 'Knowledge data is unavailable');
+    }
+}
+
+export function createKnowledgeStore(env: Env) {
+    if (env.KNOWLEDGE_ENABLED !== 'true' || env.NODE_ENV !== 'development' || !env.SUPABASE_CHAT_RPC_SERVICE_KEY) {
+        throw new Error('Private knowledge base is disabled');
+    }
+    const db = createClient(env.SUPABASE_URL, env.SUPABASE_CHAT_RPC_SERVICE_KEY, {
+        auth: { persistSession: false, autoRefreshToken: false },
+        global: { fetch: (url, init) => {
+            const timeout = AbortSignal.timeout(15_000);
+            const signal = init?.signal ? AbortSignal.any([timeout, init.signal]) : timeout;
+            return fetch(url, { ...init, signal });
+        } },
+    });
+    const rpc = async (name: string, args: Record<string, unknown> = {}, signal?: AbortSignal): Promise<unknown> => {
+        const query = db.rpc(name, args);
+        const { data, error } = await (signal ? query.abortSignal(signal) : query);
+        if (error) throw knowledgeRpcError(error.code);
+        return data;
+    };
+    return {
+        rpc,
+        async verifyDimensions() {
+            if (await rpc('knowledge_dimensions') !== EMBEDDING_DIMENSIONS) {
+                throw new Error('The installed vector column does not match the required 1536 dimensions');
+            }
+        },
+        async upload(path: string, data: Buffer, contentType: string) {
+            const { error } = await db.storage.from(bucket).upload(storagePath.parse(path), data, { contentType, upsert: false });
+            if (error) throw new HttpError(503, 'Private file upload failed');
+        },
+        async download(path: string, signal: AbortSignal) {
+            const { data, error } = await db.storage.from(bucket).download(storagePath.parse(path)).asStream();
+            if (error || !data) throw new Error('Private attachment is unavailable');
+            const reader = data.getReader();
+            const chunks: Uint8Array[] = [];
+            let length = 0;
+            const cancel = () => { void reader.cancel().catch(() => {}); };
+            signal.addEventListener('abort', cancel, { once: true });
+            try {
+                for (;;) {
+                    signal.throwIfAborted();
+                    const part = await reader.read();
+                    signal.throwIfAborted();
+                    if (part.done) break;
+                    length += part.value.byteLength;
+                    if (length > MAX_FILE_BYTES) throw new Error('Private attachment exceeds size limit');
+                    chunks.push(part.value);
+                }
+                return Buffer.concat(chunks, length);
+            } finally {
+                signal.removeEventListener('abort', cancel);
+                await reader.cancel().catch(() => {});
+            }
+        },
+        async cleanup(path: string) {
+            const { error } = await db.storage.from(bucket).remove([storagePath.parse(path)]);
+            if (error) throw new Error('Private attachment cleanup could not finish');
+            await rpc('knowledge_cleanup', { operation: 'ack', item: path });
+        },
+    };
+}
+
+export type KnowledgeStore = ReturnType<typeof createKnowledgeStore>;
+
+export function meteredEmbeddings(
+    store: Pick<KnowledgeStore, 'rpc'>, provider: EmbedProvider,
+    options: { model: string; budget: number; usdPerMillion: number },
+) {
+    function reserve(scope: EmbedScope, amount: number, mode: 'embedding' | 'context', signal: AbortSignal) {
+        return store.rpc('knowledge_reserve', {
+            tenant: scope.tenant, site: scope.site, actor: scope.actor, bot: scope.bot, thread: scope.thread ?? null,
+            job: scope.job ?? null, run: scope.run ?? null, project_limit: options.budget, amount, mode,
+        }, signal);
+    }
+    return {
+        async embed(scope: EmbedScope, inputs: string[], signal: AbortSignal) {
+            const bytes = inputs.reduce((sum, item) => sum + Buffer.byteLength(item), 0);
+            if (!inputs.length || inputs.length > 8 || bytes > 48_000) throw new Error('Invalid embedding batch');
+            const mark = z.uuid().parse(await reserve(scope, 2 * (bytes + 32 * inputs.length), 'embedding', signal));
+            let usage: Record<string, unknown> = { model: options.model };
+            try {
+                signal.throwIfAborted();
+                const embedded = await provider(inputs, signal);
+                usage = { ...usage, inputTokens: embedded.tokens, estimatedUsd: embedded.tokens * options.usdPerMillion / 1_000_000 };
+                return embedded.vectors;
+            } finally {
+                // Missing terminal data never refunds a reservation.
+                await store.rpc('knowledge_embed_finish', { mark, usage }).catch(() => {});
+            }
+        },
+        async context(scope: EmbedScope, instructions: string, signal: AbortSignal) {
+            await reserve(scope, 2 * (Buffer.byteLength(instructions) + 256), 'context', signal);
+        },
+    };
+}

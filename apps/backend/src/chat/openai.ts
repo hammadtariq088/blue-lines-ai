@@ -1,3 +1,4 @@
+import OpenAI from 'openai';
 import { z } from 'zod';
 import type { Env } from '../env.js';
 
@@ -11,7 +12,6 @@ type SDK = { responses: { create(body: {
     model: string; instructions: string; input: InputMessage[]; max_output_tokens: number;
     stream: true; store: false; tools: [];
 }, options: { signal: AbortSignal; maxRetries: number }): Promise<AsyncIterable<unknown>> } };
-type SDKConstructor = new (config: { apiKey: string; timeout: number; maxRetries: number; baseURL: string; logLevel: 'off' }) => SDK;
 
 const usageSchema = z.object({ input_tokens: z.number().int().nonnegative(), output_tokens: z.number().int().nonnegative() });
 const responseEvent = z.object({
@@ -45,12 +45,32 @@ export function openAIProvider(client: SDK, model: string): ChatProvider {
     };
 }
 
-export async function createOpenAIProvider(env: Env): Promise<ChatProvider> {
-    if (!env.OPENAI_API_KEY || !env.OPENAI_CHAT_MODEL) throw new Error('Private chat provider is not configured');
-    // Keep the SDK outside compilation and load it only when the private engine is enabled.
-    const packageName = 'openai';
-    const { default: OpenAI } = await import(packageName) as { default: SDKConstructor };
-    return openAIProvider(new OpenAI({
+export function createOpenAIClient(env: Env) {
+    if (!env.OPENAI_API_KEY) throw new Error('Private OpenAI provider is not configured');
+    return new OpenAI({
         apiKey: env.OPENAI_API_KEY, timeout: 10_000, maxRetries: 0, baseURL: 'https://api.openai.com/v1', logLevel: 'off',
-    }), env.OPENAI_CHAT_MODEL);
+    });
+}
+
+export function createOpenAIProvider(env: Env, client = createOpenAIClient(env)): ChatProvider {
+    if (!env.OPENAI_CHAT_MODEL) throw new Error('Private chat model is not configured');
+    return openAIProvider(client, env.OPENAI_CHAT_MODEL);
+}
+
+export const EMBEDDING_DIMENSIONS = 1536;
+export type EmbedProvider = (input: string[], signal: AbortSignal) => Promise<{ vectors: number[][]; tokens: number }>;
+
+export function embeddingProvider(client: Pick<OpenAI, 'embeddings'>, model: string): EmbedProvider {
+    return async (input, signal) => {
+        const response = await client.embeddings.create({
+            model, input, dimensions: EMBEDDING_DIMENSIONS, encoding_format: 'float',
+        }, { signal, maxRetries: 1 });
+        const rows = [...response.data].sort((a, b) => a.index - b.index);
+        if (rows.length !== input.length || rows.some((row, i) => row.index !== i || row.embedding.length !== EMBEDDING_DIMENSIONS ||
+            row.embedding.some(value => !Number.isFinite(value)) || !row.embedding.some(value => value !== 0)) ||
+            !Number.isSafeInteger(response.usage.prompt_tokens) || response.usage.prompt_tokens < 0) {
+            throw new Error('Unexpected embedding response');
+        }
+        return { vectors: rows.map(row => row.embedding), tokens: response.usage.prompt_tokens };
+    };
 }

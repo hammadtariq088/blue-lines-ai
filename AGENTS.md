@@ -1,7 +1,7 @@
 # Blue Lines AI engineering rules
 
 - Preserve the npm workspaces and the requested Next.js/Express/Supabase stack.
-- Phase 3 permits the private, authenticated OpenAI testing engine. Public chat, crawling, widgets, billing, WooCommerce, and WordPress connections remain out of scope.
+- Phase 4 permits private OpenAI testing, knowledge management, and explicitly queued development ingestion. Keep live AI and ingestion disabled by default. Public chat, bulk crawling, widgets, billing, WooCommerce, and WordPress connections remain out of scope.
 - Tenant tables require organization_id, RLS, and composite foreign keys for tenant-owned parents.
 - Use the caller's verified Supabase token for API database operations. Never use service-role credentials to simplify CRUD.
 - Only trusted SQL administration may assign platform administrators or organization memberships in Phase 1.
