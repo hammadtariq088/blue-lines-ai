@@ -1,0 +1,119 @@
+import { createServer } from 'node:http';
+import { Duplex } from 'node:stream';
+import { describe, expect, it, vi } from 'vitest';
+import { starterDraft, widgetSnippet } from '@blue-lines/shared';
+import { createApp } from '../src/app.js';
+import { envSchema } from '../src/env.js';
+import { registerWidget } from '../src/widget/routes.js';
+import { visitorTokens, type VisitorScope } from '../src/widget/tokens.js';
+import { HttpError } from '../src/http-error.js';
+
+const secret = 'a4'.repeat(32);
+const origin = 'https://widget.example.org';
+const scope: VisitorScope = {
+    session: '11111111-1111-4111-8111-111111111111', tenant: '22222222-2222-4222-8222-222222222222',
+    site: '33333333-3333-4333-8333-333333333333', bot: '44444444-4444-4444-8444-444444444444',
+    publicId: '55555555-5555-4555-8555-555555555555', origin, live: false,
+};
+const turn = '66666666-6666-4666-8666-666666666666';
+const widget = starterDraft('Fixture widget', 'widget.example.org').widget;
+const tokens = visitorTokens(secret);
+const environment = { PORT: 4000, SUPABASE_URL: 'https://supabase.example.invalid',
+    SUPABASE_ANON_KEY: 'fixture-public-api-key', CORS_ORIGINS: [origin] };
+const header = { Origin: origin };
+
+function fixture(nodeEnv: 'production' | 'test' = 'test') {
+    const rpc = vi.fn(async (name: string, args?: Record<string, unknown>) => {
+        if (name === 'widget_open') return { ...scope, widget, draft_ai: 'private fixture', published_ai: 'private too' };
+        if (name === 'widget_session') {
+            if (args?.sid !== scope.session || args?.tenant !== scope.tenant) throw new HttpError(404, 'Session unavailable');
+            return { widget, publicId: scope.publicId, messages: [], privateSettings: 'private fixture' };
+        }
+        if (name === 'widget_begin') return { turn, business: 'Fixture', history: [],
+            settings: { instructions: 'Protected instructions', contact: '', dailyTokens: 100000, requestsPerMinute: 3 } };
+        return null;
+    });
+    const app = createApp({ ...environment, NODE_ENV: nodeEnv }, undefined, undefined, instance => registerWidget(instance, {
+        origins: [origin], secret, projectLimit: 100000, maxOutput: 512, model: 'local-mock', inputRate: 0, outputRate: 0,
+    }, rpc));
+    return { app, rpc };
+}
+
+async function request(app: ReturnType<typeof createApp>, method: string, path: string, headers: Record<string, string> = {}, payload?: object) {
+    const server = createServer(app);
+    let wire = '';
+    const socket = new Duplex({
+        read() {},
+        write(chunk, _encoding, done) { wire += chunk.toString(); done(); },
+    });
+    Object.assign(socket, { remoteAddress: '127.0.0.1', setTimeout: () => socket });
+    const finished = new Promise<void>(resolve => socket.once('finish', resolve));
+    const body = payload ? JSON.stringify(payload) : '';
+    server.emit('connection', socket);
+    const rest = Object.entries(headers).map(([k,v]) => `${k}: ${v}\r\n`).join('');
+    socket.push(`${method} ${path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n${rest}Content-Type: application/json\r\nContent-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`);
+    await finished;
+    return wire;
+}
+
+describe('development widget security boundary', () => {
+    it('rejects production activation and never mounts production widget routes', async () => {
+        expect(envSchema.safeParse({ ...environment, NODE_ENV: 'production', CORS_ORIGINS: origin,
+            WIDGET_DEV_ENABLED: 'true', WIDGET_SESSION_SIGNING_KEY: secret, WIDGET_DEV_ORIGINS: origin,
+            SUPABASE_CHAT_RPC_SERVICE_KEY: 'not-a-real-service-key' }).success).toBe(false);
+        const { app, rpc } = fixture('production');
+        expect(await request(app, 'POST', '/widget/v1/init', header, { botId: scope.publicId })).toMatch(/^HTTP\/1.1 404/);
+        expect(rpc).not.toHaveBeenCalled();
+    });
+    it('issues bound expiring tokens and refuses modification, wrong origin and live escalation', () => {
+        const now = 135000;
+        const token = tokens.issue(scope, now);
+        expect(tokens.verify(token, origin, false, now)).toEqual(scope);
+        expect(tokens.verify(token, origin, false, now + 900000)).toBeUndefined();
+        expect(tokens.verify(token, 'https://wrong.example.org', false, now)).toBeUndefined();
+        expect(tokens.verify(token, origin, true, now)).toBeUndefined();
+        expect(tokens.verify('a' + token, origin, false, now)).toBeUndefined();
+        assertSnippet();
+    });
+    it('keeps origin rejection and visitor authentication separate', async () => {
+        const { app, rpc } = fixture();
+        expect(await request(app, 'POST', '/widget/v1/init', { Origin: 'https://wrong.example.org' }, { botId: scope.publicId })).toMatch(/^HTTP\/1.1 403/);
+        expect(await request(app, 'GET', '/widget/v1/session', { ...header, Authorization: 'Bearer ' + scope.publicId })).toMatch(/^HTTP\/1.1 401/);
+        expect(rpc).not.toHaveBeenCalled();
+    });
+    it('serves published widget fields only and binds data operations to the signed session', async () => {
+        const { app, rpc } = fixture();
+        const result = await request(app, 'POST', '/widget/v1/init', header, { botId: scope.publicId });
+        expect(result).toMatch(/^HTTP\/1.1 200/);
+        expect(result.toLowerCase()).toContain('cache-control: no-store');
+        expect(result).toContain('Fixture widget');
+        expect(result).not.toMatch(/draft_ai|published_ai|private fixture|private too/);
+        const stolen = tokens.issue({ ...scope, session: turn });
+        const token = tokens.issue(scope);
+        expect(await request(app, 'GET', '/widget/v1/session', { ...header, Authorization: 'Bearer ' + stolen })).toMatch(/^HTTP\/1.1 404/);
+        expect(await request(app, 'GET', '/widget/v1/session', { ...header, Authorization: 'Bearer ' + token })).toMatch(/^HTTP\/1.1 200/);
+        expect(rpc).toHaveBeenLastCalledWith('widget_session', {
+            sid: scope.session, tenant: scope.tenant, site: scope.site, bot: scope.bot, request_origin: origin, uses_live: false, action: 'history',
+        });
+    });
+    it('streams a mock reply through reservation and finalization without private instructions', async () => {
+        const { app, rpc } = fixture();
+        const auth = { ...header, Authorization: 'Bearer ' + tokens.issue(scope) };
+        const result = await request(app, 'POST', '/widget/v1/messages', auth, { message: 'hello' });
+        expect(result).toMatch(/^HTTP\/1.1 200/);
+        expect(result).toContain('event: delta');
+        expect(result).toContain('event: done');
+        expect(result).not.toContain('Protected instructions');
+        expect(rpc).toHaveBeenLastCalledWith('widget_finish', expect.objectContaining({
+            turn, sid: scope.session, result: 'completed', usage: expect.objectContaining({ inputTokens: 0, outputTokens: 0 }),
+        }));
+        rpc.mockRejectedValueOnce(new HttpError(429, 'Chat limit reached'));
+        expect(await request(app, 'POST', '/widget/v1/messages', auth, { message: 'hello' })).toMatch(/^HTTP\/1.1 429/);
+    });
+});
+
+function assertSnippet() {
+    expect(widgetSnippet('http://127.0.0.1:4000', scope.publicId)).toContain('widget/assets/0.6.0/widget.js');
+    expect(widgetSnippet('https://widget.example.org', scope.publicId)).toContain('data-blai-bot="' + scope.publicId);
+    expect(() => widgetSnippet('javascript:alert(1)', scope.publicId)).toThrow();
+}

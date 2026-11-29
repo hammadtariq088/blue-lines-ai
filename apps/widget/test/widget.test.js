@@ -1,0 +1,89 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { ReadableStream } from 'node:stream/web';
+import { TextEncoder } from 'node:util';
+import { markdown, productCards, safeLink, sourceLinks } from '../src/format.js';
+import { httpTransport, readEvents } from '../src/transport.js';
+import { widgetRegistry } from '../src/registry.js';
+
+function fakeDocument() {
+    return {
+        createElement(tag) {
+            return { tag, children: [], textContent: '', attributes: {}, append(...children) { this.children.push(...children); },
+                setAttribute(name, value) { this.attributes[name] = value; } };
+        },
+        createTextNode(value) { return { value }; },
+    };
+}
+
+test('Markdown escapes markup and renders only approved link protocols', () => {
+    const doc = fakeDocument();
+    const rendered = JSON.stringify(markdown(doc, '<img onerror=alert(1)>\n- **Important** [blocked](javascript:foo) [safe](https://example.org/a)'));
+    assert.match(rendered, /<img onerror=alert/); // A text node, never an img element.
+    assert.doesNotMatch(rendered, /"tag":"img"|javascript:/);
+    assert.match(rendered, /"tag":"strong"/);
+    assert.match(rendered, /https:\/\/example.org\/a/);
+    assert.equal(safeLink('https://attacker@example.org'), undefined);
+    const links = sourceLinks(doc, [{ id: 1, title: 'Good', url: 'https://example.org/' }, { id: 2, title: 'Unsafe', url: 'data:text/html,<script>' }], 'Sources');
+    assert.match(JSON.stringify(links), /Example|Good/);
+    assert.doesNotMatch(JSON.stringify(links), /data:text/);
+    assert.doesNotMatch(JSON.stringify(productCards(doc, [{ title: 'Sample', url: 'javascript:alert(1)' }])), /javascript:/);
+});
+
+test('registry deduplicates repeated scripts and staggers independent launchers', () => {
+    const registry = widgetRegistry();
+    const offsets = [], closed = [];
+    const widget = (id, side) => ({ position: () => side, offset: n => offsets.push([id,n]), close: () => closed.push(id) });
+    const a = widget('a','right'), b = widget('b','right'), c = widget('c','left');
+    assert.equal(registry.add('a', a), true);
+    assert.equal(registry.add('a', b), false);
+    assert.equal(registry.add('b', b), true);
+    assert.equal(registry.add('c', c), true);
+    registry.layout();
+    assert.deepEqual(offsets, [['a',0],['b',1],['c',0]]);
+    registry.activate(b);
+    assert.deepEqual(closed, ['a','c']);
+});
+
+test('SSE preserves split Unicode and returns citations only on completion', async () => {
+    const bytes = new TextEncoder().encode('event: delta\r\ndata: {"text":"سلام"}\r\n\r\nevent: done\ndata: {"citations":[{"id":1}]}\n\n');
+    const stream = new ReadableStream({ start(controller) {
+        for (let i = 0; i < bytes.length; i += 2) controller.enqueue(bytes.slice(i,i+2));
+        controller.close();
+    } });
+    let output = '';
+    const result = await readEvents(stream, new globalThis.AbortController().signal, text => { output += text; });
+    assert.equal(output, 'سلام');
+    assert.deepEqual(result, { citations: [{ id: 1 }] });
+});
+
+test('cancel interrupts a stalled read and incomplete streams report failure', async () => {
+    let cancelled = false;
+    const controller = new globalThis.AbortController();
+    const stream = new ReadableStream({ cancel() { cancelled = true; } });
+    const pending = readEvents(stream, controller.signal, () => {});
+    controller.abort();
+    await assert.rejects(pending, { name: 'AbortError' });
+    assert.equal(cancelled, true);
+    const ended = new ReadableStream({ start(value) { value.close(); } });
+    await assert.rejects(readEvents(ended, new globalThis.AbortController().signal, () => {}), /interrupted/);
+});
+
+test('transport never resends a failed request and rejects cross-bot resume tokens', async () => {
+    const calls = [];
+    const fetcher = async (url, init) => {
+        calls.push([url, init]);
+        if (url.endsWith('/session')) return globalThis.Response.json({ publicId: 'other-bot' });
+        if (url.endsWith('/init')) return globalThis.Response.json({ publicId: 'this-bot', token: 'test-token' });
+        throw new TypeError('Offline');
+    };
+    const storage = { getItem: () => 'old-token', setItem() {}, removeItem() {} };
+    const transport = httpTransport('https://widget.example', 'this-bot', storage, fetcher);
+    const signal = new globalThis.AbortController().signal;
+    await transport.open(signal);
+    assert.equal(calls[0][1].headers.get('Authorization'), 'Bearer old-token');
+    assert.equal(calls[1][1].headers.get('Authorization'), null);
+    await assert.rejects(transport.send('hello', signal, () => {}), /Offline/);
+    assert.equal(calls.length, 3);
+    assert.equal(calls[2][1].headers.get('Authorization'), 'Bearer test-token');
+});

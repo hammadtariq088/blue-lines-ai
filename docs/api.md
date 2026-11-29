@@ -58,3 +58,7 @@ See [Knowledge base and private ingestion](knowledge-base.md) for source endpoin
 ## Phase 5 private chatbot configuration
 
 See [Chatbot builder](chatbot-builder.md) for the authenticated authoring endpoints, optimistic revisions, snapshot publication, and the separate private AI test workflow. Publication has no public runtime or installation side effect.
+
+## Phase 6 development widget
+
+See [Website widget](widget.md) for the disabled-by-default routes, session and origin policy, standalone demo, and private installation procedure.

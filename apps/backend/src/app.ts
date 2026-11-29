@@ -23,11 +23,12 @@ function check(error: {
     if (error)
         throw new HttpError(error.code === '23505' ? 409 : error.code === '42501' ? 403 : 500, error.code === '23505' ? 'Record already exists' : error.code === '42501' ? 'Forbidden' : 'Database operation failed');
 }
-export function createApp(env: Env, authenticate?: Authenticator, configureInternalChat?: (app: express.Express) => void) {
+export function createApp(env: Env, authenticate?: Authenticator, configureInternalChat?: (app: express.Express) => void, configureWidget?: (app: express.Express) => void) {
     const app = express();
     app.disable('x-powered-by');
     app.use((_req, res, next) => { res.locals.requestId = randomUUID(); res.setHeader('X-Request-ID', res.locals.requestId); next(); });
     app.use(helmet());
+    if (env.NODE_ENV !== 'production') configureWidget?.(app);
     app.use(cors({ origin(origin, cb) {
             if (!origin || env.CORS_ORIGINS.includes(origin))
                 cb(null, true);

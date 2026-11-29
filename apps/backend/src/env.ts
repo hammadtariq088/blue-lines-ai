@@ -1,8 +1,10 @@
+import { widgetEnv, checkWidgetEnv } from './widget/config.js';
 import { z } from 'zod';
 import { chatEnv, checkChatEnv } from './chat/config.js';
 import { knowledgeEnv, checkKnowledgeEnv } from './knowledge/config.js';
 export const envSchema = z.object({
     ...chatEnv.shape,
+    ...widgetEnv.shape,
     ...knowledgeEnv.shape,
     NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
     PORT: z.coerce.number().int().min(1).max(65535).default(4000),
@@ -16,7 +18,7 @@ export const envSchema = z.object({
         }
     }), 'Use comma-separated exact origins without trailing slashes'),
     CREDENTIAL_ENCRYPTION_KEY: z.string().regex(/^[0-9a-fA-F]{64}$/).optional()
-}).superRefine(checkChatEnv).superRefine(checkKnowledgeEnv);
+}).superRefine(checkChatEnv).superRefine(checkKnowledgeEnv).superRefine(checkWidgetEnv);
 export type Env = z.infer<typeof envSchema>;
 export function readEnv() {
     const result = envSchema.safeParse(process.env);

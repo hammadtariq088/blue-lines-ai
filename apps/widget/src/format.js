@@ -1,0 +1,89 @@
+export function safeLink(raw) {
+    try {
+        if (typeof raw !== 'string' || raw.length > 2048) return;
+        const url = new URL(raw);
+        if (url.protocol === 'https:' && !url.username && !url.password) return url.href;
+    } catch { /* Treat malformed URLs as text. */ }
+}
+
+export function el(doc, tag, text, className) {
+    const node = doc.createElement(tag);
+    if (text !== undefined) node.textContent = text;
+    if (className) node.className = className;
+    return node;
+}
+
+function link(doc, text, url) {
+    const node = el(doc, 'a', text);
+    node.href = url;
+    node.target = '_blank';
+    node.rel = 'noopener noreferrer';
+    return node;
+}
+
+function inline(doc, target, source) {
+    let cursor = 0;
+    const pattern = /\[([^\]\n]{1,180})\]\(([^\s)<>]{1,1000})\)|\*\*([^*\n]{1,1000})\*\*|`([^`\n]{1,1000})`/g;
+    for (const match of source.matchAll(pattern)) {
+        target.append(doc.createTextNode(source.slice(cursor, match.index)));
+        if (match[1] !== undefined) {
+            const url = safeLink(match[2]);
+            target.append(url ? link(doc, match[1], url) : doc.createTextNode(match[1]));
+        } else {
+            target.append(el(doc, match[3] ? 'strong' : 'code', match[3] ?? match[4]));
+        }
+        cursor = match.index + match[0].length;
+    }
+    target.append(doc.createTextNode(source.slice(cursor)));
+}
+
+export function markdown(doc, value) {
+    const container = el(doc, 'div', undefined, 'markdown');
+    let list;
+    for (const line of String(value).slice(0, 16000).split('\n').slice(0, 240)) {
+        if (!line.trim()) { list = undefined; continue; }
+        const bullet = /^[-*] (.+)/.exec(line);
+        if (bullet) {
+            if (!list) { list = el(doc, 'ul'); container.append(list); }
+            const item = el(doc, 'li'); inline(doc, item, bullet[1]); list.append(item);
+        } else {
+            list = undefined;
+            const heading = /^#{1,4} (.+)/.exec(line);
+            const node = el(doc, 'p');
+            if (heading) { const strong = el(doc, 'strong'); inline(doc, strong, heading[1]); node.append(strong); }
+            else inline(doc, node, line);
+            container.append(node);
+        }
+    }
+    return container;
+}
+
+export function sourceLinks(doc, rows, label) {
+    const values = Array.isArray(rows) ? rows.slice(0, 3) : [];
+    const list = el(doc, 'ul', undefined, 'sources');
+    list.setAttribute('aria-label', label);
+    for (const row of values) {
+        if (!row || typeof row.title !== 'string' || !Number.isInteger(row.id) || row.id < 1 || row.id > 3) continue;
+        const item = el(doc, 'li');
+        const title = '[' + row.id + '] ' + row.title.slice(0, 180);
+        const url = safeLink(row.url);
+        item.append(url ? link(doc, title, url) : doc.createTextNode(title));
+        list.append(item);
+    }
+    return list;
+}
+
+// Rendering-only extension point. Never interpret model-authored HTML as a card.
+export function productCards(doc, rows) {
+    const cards = el(doc, 'div', undefined, 'products');
+    for (const row of Array.isArray(rows) ? rows.slice(0, 3) : []) {
+        if (!row || typeof row.title !== 'string') continue;
+        const card = el(doc, 'article');
+        const title = row.title.slice(0, 120);
+        const url = safeLink(row.url);
+        card.append(url ? link(doc, title, url) : el(doc, 'strong', title));
+        if (typeof row.description === 'string') card.append(el(doc, 'p', row.description.slice(0, 240)));
+        cards.append(card);
+    }
+    return cards;
+}

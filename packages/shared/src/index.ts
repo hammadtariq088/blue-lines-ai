@@ -18,3 +18,4 @@ export type Website = {
 };
 
 export * from './chatbot-builder';
+export * from './widget-contract';

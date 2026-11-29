@@ -3,21 +3,12 @@
 import { useState } from 'react';
 import { Bot, CircleHelp, MessageCircle, Monitor, Send, Smartphone, Sparkles, X } from 'lucide-react';
 import { useTheme } from 'next-themes';
-import type { WidgetSettings } from '@blue-lines/shared';
+import { widgetColors, widgetContrast as contrast, type WidgetSettings } from '@blue-lines/shared';
 import { Button } from './ui/button';
 import { Input } from './ui/input';
 import { panel } from './dashboard-ui';
 
 const icons = { message: MessageCircle, sparkles: Sparkles, help: CircleHelp };
-function contrast(hex: string) {
-    if (!/^#[0-9a-f]{6}$/i.test(hex)) return '#111827';
-    const [r, g, b] = [1, 3, 5].map(offset => {
-        const v = parseInt(hex.slice(offset, offset + 2), 16) / 255;
-        return v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4;
-    });
-    return r * 0.2126 + g * 0.7152 + b * 0.0722 > 0.179 ? '#000000' : '#ffffff';
-}
-
 export function WidgetImage({ src, label }: { src: string | null; label: string }) {
     if (!src?.startsWith('data:image/png;base64,')) return null;
     // Inline, validated PNG data. No remote requests or external URLs.
@@ -32,9 +23,7 @@ export function ChatbotPreview({ widget }: { widget: WidgetSettings }) {
     const [showContact, setShowContact] = useState(false);
     const { resolvedTheme } = useTheme();
     const dark = widget.theme === 'dark' || (widget.theme === 'system' && resolvedTheme === 'dark');
-    const background = dark && widget.background === '#f5f7fb' ? '#111e38' : widget.background;
-    const assistant = dark && widget.assistantBubble === '#ffffff' ? '#263754' : widget.assistantBubble;
-    const visitor = dark && widget.visitorBubble === '#dbe7ff' ? '#234b99' : widget.visitorBubble;
+    const { background, assistant, visitor } = widgetColors(widget, dark);
     const Icon = icons[widget.icon];
     const direction = widget.language === 'ur' ? 'rtl' : 'ltr';
     function send(text: string) {

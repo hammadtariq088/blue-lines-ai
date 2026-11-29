@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+    <title>Blue Lines AI · Widget demo</title>
+    <style>
+        :root { color-scheme: light dark; font-family: system-ui,sans-serif; }
+        body { margin: 0; min-height: 100dvh; background: #edf2fa; color: #142340; }
+        main { max-width: 45rem; margin: auto; padding: clamp(1.5rem,6vw,5rem); }
+        h1 { letter-spacing: -.035em; font-size: clamp(2rem,5vw,3.4rem); }
+        li { margin-block: .6rem; }
+        @media (prefers-color-scheme: dark) { body { background: #101c31; color: #eef4ff; } }
+    </style>
+</head>
+<body>
+    <main>
+        <p>Blue Lines Tech</p>
+        <h1>Website chat demo</h1>
+        <p>Three independent assistants simulate streaming replies locally. Open a chat in either corner to try it.</p>
+        <ul>
+            <li>English, Urdu and Roman Urdu, with right-to-left layout for Urdu.</li>
+            <li>Suggestions, citations, cancellation, new conversations, and a consent form preview.</li>
+            <li>The repeated English script tag is ignored. No AI keys or database are required.</li>
+        </ul>
+    </main>
+    <script async src="./widget.js" data-blai-demo="english"></script>
+    <script async src="./widget.js" data-blai-demo="english"></script>
+    <script async src="./widget.js" data-blai-demo="urdu" data-blai-lang="ur"></script>
+    <script async src="./widget.js" data-blai-demo="roman-urdu" data-blai-lang="ur-Latn"></script>
+</body>
+</html>

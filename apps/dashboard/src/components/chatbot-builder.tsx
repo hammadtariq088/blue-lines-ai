@@ -4,7 +4,8 @@ import { useEffect, useState } from 'react';
 import Link from 'next/link';
 import { ZodError } from 'zod';
 import { Bot, FlaskConical, Plus, Save } from 'lucide-react';
-import { builderDraft, builderPublish, BUILDER_ASSET_BYTES, chatbotTemplates, starterDraft, type BuilderDraft, type WidgetSettings } from '@blue-lines/shared';
+import { builderDraft, builderPublish, widgetSnippet, BUILDER_ASSET_BYTES, chatbotTemplates, starterDraft, type BuilderDraft, type WidgetSettings } from '@blue-lines/shared';
+import { publicEnv } from '@/lib/env';
 import { api } from '@/lib/api';
 import { useWorkspace } from './workspace-context';
 import { ChatbotPreview } from './chatbot-preview';
@@ -15,7 +16,7 @@ import { Empty, LoadError, PageHeading, Skeleton, panel } from './dashboard-ui';
 
 const tabs = ['General', 'Appearance', 'AI Behavior', 'Knowledge', 'Leads', 'Deployment'] as const;
 type Tab = typeof tabs[number];
-type Summary = { id: string; name: string; status: string; revision: number; publishedAt: string | null; hasUnpublishedChanges: boolean };
+type Summary = { id: string; name: string; status: string; publicId?: string; revision: number; publishedAt: string | null; hasUnpublishedChanges: boolean };
 type Source = { id: string; title: string; status: string };
 type Detail = Summary & {
     draft: BuilderDraft | null; sources: Source[];
@@ -232,6 +233,10 @@ function BuilderEditor({ detail, host, organization, website, base, liveBase, li
                 <Button variant="outline" disabled={busy || dirty} onClick={() => change('duplicate')}>Duplicate saved draft</Button>
                 <Button variant="ghost" disabled={busy || !summary} onClick={() => setConfirmDelete(true)}>Delete chatbot</Button>
             </div>
+            {summary?.publishedAt && summary.publicId && <label className="block text-sm font-medium">Installation snippet
+                <textarea readOnly rows={3} spellCheck={false} className={field + ' font-mono'} value={widgetSnippet(publicEnv().api, summary.publicId)}/>
+                <span className="mt-1 block text-xs text-muted-foreground">For an approved development website. Production widget routes remain disabled.</span>
+            </label>}
             {confirmDelete && <section aria-label="Confirm chatbot deletion" className="space-y-3 rounded-lg border border-red-400 p-3 text-sm">
                 <p>Delete this chatbot, its test conversations, and its assigned knowledge sources?</p>
                 <div className="flex flex-wrap gap-2"><Button variant="destructive" disabled={busy} onClick={() => change('delete')}>Confirm delete</Button>

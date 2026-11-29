@@ -1,0 +1,13 @@
+{
+  "name": "@blue-lines/widget",
+  "private": true,
+  "version": "0.6.0",
+  "type": "module",
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "test": "node test/widget.test.js",
+    "test:demo": "node scripts/check-demo.mjs",
+    "demo": "node scripts/demo.mjs"
+  },
+  "devDependencies": { "esbuild": "0.27.7" }
+}

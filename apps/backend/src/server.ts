@@ -1,3 +1,4 @@
+import { createDevelopmentWidget } from './widget/routes.js';
 import { registerBuilder } from './builder/routes.js';
 import { createApp } from './app.js';
 import { readEnv } from './env.js';
@@ -20,16 +21,21 @@ if (knowledge && openAI && env.KNOWLEDGE_RAG_ENABLED === 'true') {
     });
     retrieval = createRetrieval(knowledge, meter, model, env.KNOWLEDGE_MIN_SIMILARITY ?? 0.72);
 }
-const internal = openAI ? createInternalChat(env, createOpenAIProvider(env, openAI), retrieval) : undefined;
+const provider = openAI ? createOpenAIProvider(env, openAI) : undefined;
+const internal = provider ? createInternalChat(env, provider, retrieval) : undefined;
+const widget = env.WIDGET_DEV_ENABLED === 'true' ? createDevelopmentWidget(env,
+    env.WIDGET_DEV_LIVE === 'true' ? provider : undefined,
+    env.WIDGET_DEV_LIVE === 'true' && openAI && retrieval ? embeddingProvider(openAI, model) : undefined,
+) : undefined;
 const app = createApp(env, undefined, instance => {
     registerBuilder(instance, privateChat);
     internal?.(instance);
     if (knowledge) registerKnowledge(instance, knowledge, {
         ingestion: env.KNOWLEDGE_INGESTION_ENABLED === 'true', crawl: env.KNOWLEDGE_CRAWL_ENABLED === 'true',
     });
-});
+}, widget);
 const ready = () => console.info(`Blue Lines AI API listening on port ${env.PORT}`);
-const server = privateChat || knowledge ? app.listen(env.PORT, '127.0.0.1', ready) : app.listen(env.PORT, ready);
+const server = privateChat || knowledge || widget ? app.listen(env.PORT, '127.0.0.1', ready) : app.listen(env.PORT, ready);
 for (const signal of ['SIGINT', 'SIGTERM']) {
     process.on(signal, () => { server.close(() => process.exit(0)); setTimeout(() => process.exit(1), 10000).unref(); });
 }

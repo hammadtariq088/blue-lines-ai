@@ -1,0 +1,214 @@
+import express, { type Express, type Response } from 'express';
+import { once } from 'node:events';
+import { resolve } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import cors from 'cors';
+import { rateLimit } from 'express-rate-limit';
+import { createClient } from '@supabase/supabase-js';
+import { z } from 'zod';
+import { widgetSettings, WIDGET_ASSET_PATH } from '@blue-lines/shared';
+import type { Env } from '../env.js';
+import { HttpError } from '../http-error.js';
+import { reservationSchema } from '../chat/routes.js';
+import type { ChatProvider, EmbedProvider } from '../chat/openai.js';
+import { buildInstructions, estimateUsage, privateOutputGuard, privatePolicy, streamReply } from '../chat/service.js';
+import { createRetrieval, noKnowledgeReply, type Retrieve } from '../knowledge/retrieve.js';
+import { meteredEmbeddings } from '../knowledge/store.js';
+import { visitorTokens, type VisitorScope } from './tokens.js';
+import { widgetOrigin } from './config.js';
+
+const root = '/widget/v1';
+type Rpc = (name: string, args?: Record<string, unknown>, signal?: AbortSignal) => Promise<unknown>;
+type Options = {
+    origins: string[]; secret: string; provider?: ChatProvider; projectLimit: number; maxOutput: number;
+    model: string; inputRate: number; outputRate: number; assetDir?: string;
+    retrieve?: (scope: VisitorScope, turn: string) => Retrieve;
+};
+const visitorSchema = z.object({ session: z.uuid(), tenant: z.uuid(), site: z.uuid(), bot: z.uuid(), publicId: z.uuid(),
+    origin: z.string(), live: z.boolean(), widget: widgetSettings });
+const citation = z.object({ id: z.number().int().min(1).max(3), title: z.string().max(180),
+    url: z.string().max(1800).nullable() });
+const history = z.object({ widget: widgetSettings, publicId: z.uuid(), messages: z.array(z.object({
+    role: z.enum(['user','assistant']), content: z.string().max(32000), citations: z.array(citation).max(3),
+})).max(60) });
+const scopeArgs = (s: VisitorScope) => ({ sid: s.session, tenant: s.tenant, site: s.site, bot: s.bot,
+    request_origin: s.origin, uses_live: s.live });
+
+function normalizeConfig(data: unknown, selectedOrigin: string) {
+    const result = widgetSettings.safeParse(data);
+    if (!result.success || !result.data.domains.includes(widgetOrigin(selectedOrigin)?.hostname ?? '')) {
+        throw new HttpError(404, 'Widget is not available for this site');
+    }
+    return result.data;
+}
+
+function mockReply(language: string | undefined): ChatProvider {
+    const text = language === 'ur' ? 'یہ ایک فرضی جواب ہے۔ کاروباری معلومات کی تصدیق نہیں کی گئی۔'
+        : language === 'ur-Latn' ? 'Yeh aik demo jawab hai. Business maloomat ki tasdeeq nahin hui.'
+            : 'This is a **mock response**. No business information was verified.';
+    return async function* (_request, signal) {
+        for (const word of text.split(' ')) {
+            await delay(22, undefined, { signal });
+            yield { type: 'delta', text: word + ' ' };
+        }
+        yield { type: 'done', usage: { input_tokens: 0, output_tokens: 0 }, limited: false };
+    };
+}
+
+export function registerWidget(app: Express, options: Options, rpc: Rpc) {
+    const tokens = visitorTokens(options.secret);
+    const live = Boolean(options.provider);
+    if (options.assetDir) {
+        app.get(WIDGET_ASSET_PATH, (_req, res, next) => {
+            res.set({ 'Cross-Origin-Resource-Policy': 'cross-origin', 'Cache-Control': 'public, max-age=31536000, immutable' });
+            res.sendFile('widget.js', { root: options.assetDir!, cacheControl: false }, error => {
+                if (error) {
+                    res.setHeader('Cache-Control', 'no-store');
+                    next(new HttpError(404, 'Build the widget assets first'));
+                }
+            });
+        });
+    }
+    app.use(root, (req, res, next) => {
+        const origin = req.get('Origin');
+        if (!origin || !options.origins.includes(origin) || !widgetOrigin(origin)) throw new HttpError(403, 'Origin is not allowed');
+        res.set({ 'Cache-Control': 'no-store', 'Cross-Origin-Resource-Policy': 'cross-origin' });
+        next();
+    }, cors({ origin: options.origins, methods: ['GET','POST','DELETE','OPTIONS'], allowedHeaders: ['Content-Type','Authorization'] }),
+    rateLimit({ windowMs: 60000, limit: 90, standardHeaders: 'draft-8', legacyHeaders: false }),
+    express.json({ limit: '8kb', inflate: false }));
+
+    app.post(root + '/init', async (req, res) => {
+        const { botId } = z.object({ botId: z.uuid() }).strict().parse(req.body);
+        const origin = req.get('Origin')!;
+        const raw = await rpc('widget_open', { public_id: botId, request_origin: origin,
+            host: widgetOrigin(origin)!.hostname, fingerprint: tokens.fingerprint(req.ip ?? 'unknown'), uses_live: live });
+        const stored = visitorSchema.safeParse(raw);
+        if (!stored.success) throw new HttpError(404, 'Published widget is not available');
+        const { widget, ...scope } = stored.data;
+        if (scope.publicId !== botId || scope.origin !== origin || scope.live !== live) throw new HttpError(404, 'Published widget is not available');
+        res.json({ publicId: botId, token: tokens.issue(scope), widget: normalizeConfig(widget, origin), messages: [], mock: !live });
+    });
+
+    app.use(root, (req, res, next) => {
+        const raw = /^Bearer ([^\s]+)$/.exec(req.get('Authorization') ?? '')?.[1];
+        const scope = raw && tokens.verify(raw, req.get('Origin')!, live);
+        if (!scope) throw new HttpError(401, 'Visitor session is missing or expired');
+        res.locals.visitor = scope;
+        next();
+    });
+    const visitor = (res: Response) => res.locals.visitor as VisitorScope;
+
+    app.get(root + '/session', async (_req, res) => {
+        const s = visitor(res);
+        const result = history.parse(await rpc('widget_session', { ...scopeArgs(s), action: 'history' }));
+        if (result.publicId !== s.publicId) throw new HttpError(404, 'Visitor session unavailable');
+        res.json({ publicId: result.publicId, widget: normalizeConfig(result.widget, s.origin), messages: result.messages, mock: !live });
+    });
+    app.delete(root + '/session', async (_req, res) => {
+        await rpc('widget_session', { ...scopeArgs(visitor(res)), action: 'close' });
+        res.status(204).end();
+    });
+    app.post(root + '/messages', async (req, res) => {
+        const { message } = z.object({ message: z.string().trim().min(1).max(2000) }).strict().parse(req.body);
+        const scope = visitor(res);
+        const args = scopeArgs(scope);
+        const disconnect = new AbortController();
+        res.once('close', () => disconnect.abort());
+        const data = reservationSchema.safeParse(await rpc('widget_begin', { ...args, message,
+            fingerprint: tokens.fingerprint(req.ip ?? 'unknown'), output_limit: options.maxOutput, project_limit: options.projectLimit }));
+        if (!data.success) throw new HttpError(503, 'Published assistant unavailable');
+        const { turn, business, settings, history: prior } = data.data;
+        const deadline = AbortSignal.timeout(30_000);
+        const signal = AbortSignal.any([deadline, disconnect.signal]);
+        const finish = (result: string, answer: string | null, usage: unknown) =>
+            rpc('widget_finish', { ...args, turn, result, answer, usage });
+        const send = async (event: string, payload: unknown) => {
+            signal.throwIfAborted();
+            if (!res.write(`event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`)) await once(res, 'drain', { signal });
+        };
+        let metering: object = { model: options.model };
+        let saved = false;
+        try {
+            if (res.destroyed) disconnect.abort();
+            signal.throwIfAborted();
+            res.set({ 'Content-Type': 'text/event-stream; charset=utf-8', 'X-Accel-Buffering': 'no', 'Cache-Control': 'no-store, no-transform' });
+            res.flushHeaders();
+            await send('ready', {});
+            const evidence = options.retrieve ? await options.retrieve(scope, turn)(
+                { tenant: scope.tenant, site: scope.site, bot: scope.bot, actor: scope.session, thread: scope.session }, message, signal,
+            ) : undefined;
+            if (evidence && !evidence.citations.length) {
+                const answer = noKnowledgeReply(message, settings.contact || settings.supportMessage || '', settings.language);
+                await finish('completed', answer, { model: options.model, inputTokens: 0, outputTokens: 0, estimatedUsd: 0 });
+                saved = true;
+                await send('delta', { text: answer });
+                await send('done', { citations: [] });
+                return;
+            }
+            const guard = privateOutputGuard([privatePolicy, settings.instructions], text => send('delta', { text }));
+            const result = await streamReply(options.provider ?? mockReply(settings.language), {
+                instructions: buildInstructions(business, settings.instructions, settings.contact, settings) + '\n' + (evidence?.instructions ?? ''),
+                input: [...prior, { role: 'user', content: evidence?.input ?? message }],
+                maxOutput: options.maxOutput,
+            }, signal, guard.push);
+            metering = estimateUsage(result.usage, options.model, options.inputRate, options.outputRate);
+            const citations = evidence?.citations ?? [];
+            await finish('completed', result.answer, { ...metering, citations });
+            saved = true;
+            await guard.flush();
+            await send('done', { citations, limited: result.limited });
+        } catch {
+            if (!saved) await finish(disconnect.signal.aborted ? 'cancelled' : deadline.aborted ? 'timeout' : 'failed', null, metering).catch(() => {});
+            if (!res.destroyed && res.headersSent) res.write('event: error\ndata: {}\n\n');
+        } finally { res.end(); }
+    });
+    app.use(root, (_req, _res, next) => next(new HttpError(404, 'Widget route not found')));
+}
+
+export function createDevelopmentWidget(env: Env, provider?: ChatProvider, embed?: EmbedProvider) {
+    if (env.NODE_ENV !== 'development' || env.WIDGET_DEV_ENABLED !== 'true' || !env.SUPABASE_CHAT_RPC_SERVICE_KEY ||
+        !env.WIDGET_SESSION_SIGNING_KEY || !env.WIDGET_DEV_ORIGINS || Boolean(provider) !== (env.WIDGET_DEV_LIVE === 'true')) {
+        throw new Error('Development widget is disabled');
+    }
+    const db = createClient(env.SUPABASE_URL, env.SUPABASE_CHAT_RPC_SERVICE_KEY, {
+        auth: { persistSession: false, autoRefreshToken: false },
+        global: { fetch: (url, init) => {
+            const deadline = AbortSignal.timeout(8000);
+            return fetch(url, { ...init, signal: init?.signal ? AbortSignal.any([deadline, init.signal]) : deadline });
+        } },
+    });
+    const rpc: Rpc = async (name, args, signal) => {
+        const query = db.rpc(name, args);
+        const { data, error } = await (signal ? query.abortSignal(signal) : query);
+        if (error) {
+            if (error.code === '54000') throw new HttpError(429, 'Chat limit reached');
+            if (error.code === '55P03') throw new HttpError(409, 'A reply is already running');
+            if (error.code === 'P0002') throw new HttpError(404, 'Widget or session unavailable');
+            throw new HttpError(503, 'Widget is unavailable');
+        }
+        return data;
+    };
+    const projectLimit = env.OPENAI_DAILY_TOKEN_BUDGET ?? 200000;
+    return (app: Express) => registerWidget(app, {
+        origins: env.WIDGET_DEV_ORIGINS!, secret: env.WIDGET_SESSION_SIGNING_KEY!, provider,
+        assetDir: resolve(env.WIDGET_ASSET_DIR ?? '../widget/dist'), projectLimit, maxOutput: env.OPENAI_MAX_OUTPUT_TOKENS ?? 512,
+        model: provider ? env.OPENAI_CHAT_MODEL! : 'local-mock', inputRate: env.OPENAI_INPUT_USD_PER_MILLION ?? 0,
+        outputRate: env.OPENAI_OUTPUT_USD_PER_MILLION ?? 0,
+        retrieve: embed && provider && env.KNOWLEDGE_RAG_ENABLED === 'true' ? (scope, turn) => {
+            const model = env.OPENAI_EMBEDDING_MODEL!;
+            const args = scopeArgs(scope);
+            const scoped: Rpc = (name, p = {}, signal) => {
+                if (name === 'knowledge_search') return rpc('widget_search',
+                    { ...args, query_vector: p.query_vector, embedding_model: p.embedding_model, threshold: p.threshold }, signal);
+                if (name === 'knowledge_reserve') return rpc('widget_reserve',
+                    { ...args, turn, amount: p.amount, project_limit: p.project_limit, mode: p.mode }, signal);
+                if (name === 'knowledge_embed_finish') return rpc(name, p, signal);
+                throw new Error('Unexpected widget retrieval operation');
+            };
+            const store = { rpc: scoped };
+            const meter = meteredEmbeddings(store, embed, { model, budget: projectLimit, usdPerMillion: env.OPENAI_EMBEDDING_USD_PER_MILLION! });
+            return createRetrieval(store, meter, model, env.KNOWLEDGE_MIN_SIMILARITY ?? 0.72);
+        } : undefined,
+    }, rpc);
+}

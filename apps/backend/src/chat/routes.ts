@@ -21,7 +21,7 @@ const configuration = z.object({
     requestsPerMinute: z.number().int().min(1).max(10),
 }).strict();
 const input = z.object({ message: z.string().trim().min(1).max(2000) }).strict();
-const reservationSchema = z.object({
+export const reservationSchema = z.object({
     turn: uuid, business: z.string(),
     settings: configuration.omit({ name: true }).extend({
         language: language.optional(), personality: personality.optional(),
