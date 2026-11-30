@@ -21,6 +21,10 @@ const messages = {
     RPC_INPUT: 'Verify the source and chatbot configuration against the deployed knowledge migration.',
     RPC_UNAVAILABLE: 'Check Supabase connectivity and service health, then refresh the job status before rerunning.',
     QUOTA_DENIED: 'Check chatbot and project budgets and the embedding rate limit. Wait for the applicable window before queueing again.',
+    QUOTA_CHATBOT_BUDGET: 'This request exceeds the chatbot’s remaining daily token budget. Check its reservations and the UTC reset.',
+    QUOTA_PROJECT_BUDGET: 'This request exceeds the project’s remaining daily token budget. Check shared reservations and the UTC reset.',
+    QUOTA_BOTH_BUDGETS: 'This request exceeds both remaining daily token budgets. Check chatbot and project reservations and the UTC reset.',
+    QUOTA_EMBEDDING_RATE: 'This chatbot has reached 12 embedding reservations in the last minute. Check the rate window before queueing again.',
     QUOTA_RESPONSE_INVALID: 'Verify the reservation RPC and migration before running any more embedding requests.',
     DNS_FAILED: 'Check DNS resolution from the worker host.',
     HTTPS_FAILED: 'Check outbound HTTPS connectivity from the worker host.',
@@ -62,7 +66,7 @@ const messages = {
 type Code = keyof typeof messages;
 
 const rpcCodes = new Set(['42501','P0002','55P03','54000','22023','22000','22P02','23000','23502','23503','23505','23514',
-    '40001','40P01','57014','42P01','42703','42883','PGRST000','PGRST001','PGRST002','PGRST003','PGRST202','PGRST204',
+    '40001','40P01','57014','42P01','42702','42703','42883','PGRST000','PGRST001','PGRST002','PGRST003','PGRST202','PGRST204',
     'PGRST301','PGRST302','PGRST303']);
 const networkCodes = new Set(['ENOTFOUND','EAI_AGAIN','ENODATA','ECONNREFUSED','ECONNRESET','EPIPE','ENETUNREACH','EHOSTUNREACH',
     'ETIMEDOUT','UND_ERR_CONNECT_TIMEOUT','UND_ERR_HEADERS_TIMEOUT','UND_ERR_BODY_TIMEOUT','UND_ERR_SOCKET',
@@ -70,10 +74,16 @@ const networkCodes = new Set(['ENOTFOUND','EAI_AGAIN','ENODATA','ECONNREFUSED','
     'UNABLE_TO_VERIFY_LEAF_SIGNATURE','UNABLE_TO_GET_ISSUER_CERT_LOCALLY','ERR_SSL_WRONG_VERSION_NUMBER']);
 const openaiCodes = new Set(['invalid_api_key','model_not_found','insufficient_quota','rate_limit_exceeded',
     'billing_hard_limit_reached','context_length_exceeded','unsupported_value']);
+const quotaCodes = new Map<unknown, Code>([
+    ['knowledge_chatbot_budget_exhausted', 'QUOTA_CHATBOT_BUDGET'],
+    ['knowledge_project_budget_exhausted', 'QUOTA_PROJECT_BUDGET'],
+    ['knowledge_both_budgets_exhausted', 'QUOTA_BOTH_BUDGETS'],
+    ['knowledge_embedding_rate_exhausted', 'QUOTA_EMBEDDING_RATE'],
+]);
 
 export class KnowledgeDiagnostic extends Error {
     constructor(readonly stage: Stage, readonly code: Code, readonly upstream?: string,
-        readonly status?: number, readonly fields: readonly string[] = []) {
+        readonly status?: number, readonly fields: readonly string[] = [], readonly requestedTokens?: number) {
         super(messages[code]);
     }
 }
@@ -97,17 +107,19 @@ function network(error: unknown): { code: Code; upstream?: string } | undefined 
 export class KnowledgeRpcFailure extends HttpError {
     readonly upstream?: string;
     readonly websiteChanged: boolean;
+    readonly quotaCode?: Code;
     readonly transport?: { code: Code; upstream?: string };
     constructor(status: number, message: string, error: unknown, readonly remoteStatus?: number) {
         super(status, message);
         const raw = property(error, 'code');
         this.upstream = typeof raw === 'string' && rpcCodes.has(raw) ? raw : undefined;
         this.websiteChanged = this.upstream === '55P03' && property(error, 'message') === 'knowledge_website_changed';
+        if (this.upstream === '54000') this.quotaCode = quotaCodes.get(property(error, 'message')) ?? 'QUOTA_DENIED';
         this.transport = network(error);
     }
 }
 
-export function diagnose(stage: Stage, error: unknown): KnowledgeDiagnostic {
+export function diagnose(stage: Stage, error: unknown, requestedTokens?: number): KnowledgeDiagnostic {
     if (error instanceof KnowledgeDiagnostic) return error;
     if (error instanceof KnowledgeRpcFailure) {
         const upstream = error.upstream;
@@ -116,14 +128,15 @@ export function diagnose(stage: Stage, error: unknown): KnowledgeDiagnostic {
             : error.websiteChanged ? 'WEBSITE_CHANGED'
             : error.remoteStatus === 401 || error.remoteStatus === 403 ? 'RPC_PERMISSION'
             : ['42501','PGRST301','PGRST302','PGRST303'].includes(upstream ?? '') ? 'RPC_PERMISSION'
-            : ['42P01','42703','42883','PGRST202','PGRST204'].includes(upstream ?? '') ? 'RPC_SCHEMA'
+            : ['42P01','42702','42703','42883','PGRST202','PGRST204'].includes(upstream ?? '') ? 'RPC_SCHEMA'
             : stage === 'job-claim' && upstream === 'P0002' ? 'JOB_NOT_FOUND'
             : stage === 'job-claim' && upstream === '55P03' ? 'JOB_NOT_PENDING'
             : ['job-lease','quota','persist'].includes(stage) && ['P0002','55P03'].includes(upstream ?? '') ? 'JOB_LEASE_LOST'
-            : stage === 'quota' && upstream === '54000' ? 'QUOTA_DENIED'
+            : stage === 'quota' && error.quotaCode ? error.quotaCode
             : upstream === '22023' ? 'RPC_INPUT'
             : error.transport?.code ?? (stage === 'persist' ? 'INDEX_PERSISTENCE' : 'RPC_UNAVAILABLE');
-        return new KnowledgeDiagnostic(stage, code, upstream ?? error.transport?.upstream, error.remoteStatus);
+        return new KnowledgeDiagnostic(stage, code, upstream ?? error.transport?.upstream, error.remoteStatus,
+            [], stage === 'quota' && error.quotaCode ? requestedTokens : undefined);
     }
     if (stage === 'embed' && error instanceof OpenAI.APIError) {
         const upstream = typeof error.code === 'string' && openaiCodes.has(error.code) ? error.code : undefined;
@@ -155,10 +168,13 @@ export async function atStage<T>(stage: Stage, work: () => Promise<T>): Promise<
 
 export function formatKnowledgeDiagnostic(error: unknown, warning = false) {
     const diagnostic = diagnose('arguments', error);
+    const requested = diagnostic.requestedTokens;
     const safe = [
         diagnostic.upstream && (rpcCodes.has(diagnostic.upstream) || networkCodes.has(diagnostic.upstream) ||
             openaiCodes.has(diagnostic.upstream)) ? `upstream=${diagnostic.upstream}` : '',
         Number.isInteger(diagnostic.status) && diagnostic.status! >= 100 && diagnostic.status! <= 599 ? `http=${diagnostic.status}` : '',
+        requested !== undefined && Number.isSafeInteger(requested) && requested > 0 && requested <= 250_000
+            ? `requested_tokens=${requested}` : '',
         diagnostic.fields.length ? `fields=${diagnostic.fields.filter(field => Object.hasOwn(envSchema.shape, field)).join(',')}` : '',
     ].filter(Boolean);
     return `Knowledge ${warning ? 'warning' : 'failed'} [${diagnostic.stage}/${diagnostic.code}${safe.length ? ' ' + safe.join(' ') : ''}] ${messages[diagnostic.code]}`;

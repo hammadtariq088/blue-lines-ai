@@ -100,7 +100,8 @@ export async function processKnowledgeJob(
         const diagnostic = leaseFailure ?? (stop.aborted ? new KnowledgeDiagnostic('job-lease', 'JOB_CANCELLED')
             : deadline.aborted ? new KnowledgeDiagnostic('job-lease', 'JOB_TIMEOUT') : diagnose('job-claim', error));
         if (leased) {
-            const reason = diagnostic.code === 'QUOTA_DENIED' ? 'budget' : signal.aborted ? 'timeout' : 'failed';
+            const quotaDenied = diagnostic.stage === 'quota' && diagnostic.upstream === '54000';
+            const reason = quotaDenied ? 'budget' : signal.aborted ? 'timeout' : 'failed';
             await work('fail', { reason }, false).catch(recordError => {
                 options.report?.(diagnose('job-failure-record', recordError));
             });

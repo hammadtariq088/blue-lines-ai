@@ -4,7 +4,7 @@ import { z } from 'zod';
 import { EMBEDDING_DIMENSIONS, type EmbedProvider } from '../chat/openai.js';
 import type { Env } from '../env.js';
 import { HttpError } from '../http-error.js';
-import { atStage, diagnose, KnowledgeDiagnostic, KnowledgeRpcFailure } from './diagnostics.js';
+import { diagnose, KnowledgeDiagnostic, KnowledgeRpcFailure } from './diagnostics.js';
 import { MAX_FILE_BYTES } from './content.js';
 
 const bucket = 'knowledge-documents';
@@ -104,19 +104,20 @@ export type KnowledgeStore = ReturnType<typeof createKnowledgeStore>;
 
 export function meteredEmbeddings(
     store: Pick<KnowledgeStore, 'rpc'>, provider: EmbedProvider,
-    options: { model: string; budget: number; usdPerMillion: number; report?: (error: KnowledgeDiagnostic) => void },
+    options: { model: string; budget: number; usdPerMillion: number; maxRetries?: 0 | 1; report?: (error: KnowledgeDiagnostic) => void },
 ) {
     function reserve(scope: EmbedScope, amount: number, mode: 'embedding' | 'context', signal: AbortSignal) {
         return store.rpc('knowledge_reserve', {
             tenant: scope.tenant, site: scope.site, actor: scope.actor, bot: scope.bot, thread: scope.thread ?? null,
             job: scope.job ?? null, run: scope.run ?? null, project_limit: options.budget, amount, mode,
-        }, signal);
+        }, signal).catch(error => { throw diagnose('quota', error, amount); });
     }
     return {
         async embed(scope: EmbedScope, inputs: string[], signal: AbortSignal) {
             const bytes = inputs.reduce((sum, item) => sum + Buffer.byteLength(item), 0);
             if (!inputs.length || inputs.length > 8 || bytes > 48_000) throw new Error('Invalid embedding batch');
-            const hold = await atStage('quota', () => reserve(scope, 2 * (bytes + 32 * inputs.length), 'embedding', signal));
+            const attempts = 1 + (options.maxRetries ?? 1);
+            const hold = await reserve(scope, attempts * (bytes + 32 * inputs.length), 'embedding', signal);
             const parsed = z.uuid().safeParse(hold);
             if (!parsed.success) throw new KnowledgeDiagnostic('quota', 'QUOTA_RESPONSE_INVALID');
             const mark = parsed.data;

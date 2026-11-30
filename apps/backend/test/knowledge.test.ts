@@ -127,6 +127,20 @@ describe('knowledge ingestion and retrieval', () => {
         expect(provider).toHaveBeenCalledOnce();
     });
 
+    it('reserves UTF-8 bytes for one ingestion attempt, including per-chunk overhead', async () => {
+        const rpc = vi.fn().mockResolvedValue(ids.source);
+        const provider = vi.fn().mockResolvedValue({ vectors: [vector, vector], tokens: 5 });
+        const meter = meteredEmbeddings({ rpc }, provider, {
+            model: options.model, budget: 10000, usdPerMillion: 1, maxRetries: 0,
+        });
+        const scope = { tenant: ids.tenant, site: ids.site, bot: ids.bot, actor: ids.actor, job: ids.source, run: ids.thread };
+        await meter.embed(scope, ['a', 'ا'], signal);
+        expect(rpc).toHaveBeenNthCalledWith(1, 'knowledge_reserve', expect.objectContaining({
+            ...scope, mode: 'embedding', amount: 67,
+        }), signal);
+        expect(provider).toHaveBeenCalledOnce();
+    });
+
     it('uses a job lease, deduplicates content, and skips re-embedding identical inputs', async () => {
         const task = { ...ids, type: 'manual', title: 'Reference', location: null,
             text: 'Hours 9 to 5', path: null, websiteUrl: 'https://business.example.org', signatures: [] };

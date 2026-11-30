@@ -22,7 +22,7 @@ const task = {
     websiteUrl: 'https://fixture.example.invalid', signatures: [],
 };
 const options = { size: 800, overlap: 100, model: 'fixture-model', maxPages: 1 };
-const quota = { model: options.model, budget: 10000, usdPerMillion: 1 };
+const quota = { model: options.model, budget: 10000, usdPerMillion: 1, maxRetries: 0 } as const;
 const rpcError = (code: string, message = sentinel) => new KnowledgeRpcFailure(503, 'Knowledge data unavailable', { code, message });
 const signal = () => new AbortController().signal;
 afterEach(() => { vi.unstubAllGlobals(); vi.useRealTimers(); });
@@ -86,6 +86,46 @@ describe('safe development ingestion diagnostics', () => {
         const meter = meteredEmbeddings({ rpc }, embed, quota);
         await expect(meter.embed(task, ['Fixture body'], signal())).rejects.toMatchObject({ stage: 'quota', code: 'QUOTA_DENIED' });
         expect(embed).not.toHaveBeenCalled();
+    });
+
+    it.each([
+        ['42702', sentinel, 400, 'RPC_SCHEMA', 'failed', ''],
+        ['54000', 'knowledge_budget_exhausted', 500, 'QUOTA_DENIED', 'budget', ' requested_tokens=44'],
+        ['54000', 'knowledge_chatbot_budget_exhausted', 500, 'QUOTA_CHATBOT_BUDGET', 'budget', ' requested_tokens=44'],
+        ['54000', 'knowledge_project_budget_exhausted', 500, 'QUOTA_PROJECT_BUDGET', 'budget', ' requested_tokens=44'],
+        ['54000', 'knowledge_both_budgets_exhausted', 500, 'QUOTA_BOTH_BUDGETS', 'budget', ' requested_tokens=44'],
+        ['54000', 'knowledge_embedding_rate_exhausted', 500, 'QUOTA_EMBEDDING_RATE', 'budget', ' requested_tokens=44'],
+    ] as const)('reports reservation failure %s / %s without requesting embeddings', async (code, message, status, diagnostic, reason, amount) => {
+        const fetch = vi.fn<typeof globalThis.fetch>()
+            .mockResolvedValueOnce(Response.json(task))
+            .mockResolvedValueOnce(Response.json({ code, message, details: sentinel, hint: sentinel }, { status }))
+            .mockResolvedValueOnce(Response.json({}));
+        vi.stubGlobal('fetch', fetch);
+        const store = createKnowledgeStore(envSchema.parse(dev));
+        const provider = vi.fn();
+        const meter = meteredEmbeddings(store, provider, quota);
+        const output = await processKnowledgeJob(id, store, meter, options, signal())
+            .catch(error => formatKnowledgeDiagnostic(error));
+
+        expect(output).toContain(`[quota/${diagnostic} upstream=${code} http=${status}${amount}]`);
+        expect(output).not.toContain(sentinel);
+        expect(provider).not.toHaveBeenCalled();
+        const requests = fetch.mock.calls.map(([url, init]) => ({
+            path: new URL(String(url)).pathname,
+            body: JSON.parse(String(init?.body)) as Record<string, unknown>,
+        }));
+        const run = requests[0]?.body.run;
+        expect(run).toEqual(expect.stringMatching(/^[0-9a-f-]{36}$/));
+        expect(requests).toEqual([
+            { path: '/rest/v1/rpc/knowledge_work', body: { job: id, run, operation: 'claim', payload: {} } },
+            { path: '/rest/v1/rpc/knowledge_reserve', body: {
+                tenant: task.tenant, site: task.site, actor: task.actor, bot: task.bot, thread: null,
+                job: id, run, amount: 44, project_limit: quota.budget, mode: 'embedding',
+            } },
+            { path: '/rest/v1/rpc/knowledge_work', body: {
+                job: id, run, operation: 'fail', payload: { reason },
+            } },
+        ]);
     });
 
     it('makes one SDK attempt on a transient provider error and hides raw details', async () => {

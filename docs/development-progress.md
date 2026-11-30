@@ -61,3 +61,15 @@ The dashboard generates a versioned async installation snippet from each publish
 Lint, workspace type checking, backend and optimized widget builds passed. Forty-nine focused backend tests and five widget tests passed. The integrated DOM fixture ran the built bundle with no network, verified duplicate suppression and multiple independent demo instances, checked mock streaming and citations, and verified RTL and responsive CSS. Headless Chrome failed before page load because the sandbox denied a socket operation. Real browser rendering, mobile and WordPress theme testing, and the full dashboard build remain open.
 
 The incremental SQL migration and rollback fixture suite were not run because a disposable migrated database was unavailable. Live session, shared quota, PostgreSQL RLS, Storage, and model acceptance checks remain open, including prior phase security requirements. No production migration, live OpenAI call, ingestion run, or public deployment was performed. See [Website widget](widget.md) for demo and private installation commands.
+
+## Knowledge ingestion quota reservation fix
+
+The ingestion branch of `public.knowledge_reserve` used an ambiguous `actor` reference while checking the job lease. Migration `202612010001_fix_knowledge_reservation_scope.sql` qualifies the function parameter and preserves the RPC signature, grants, advisory lock, and existing budgets. The worker reports PostgreSQL SQLSTATE `42702` in its sanitized quota diagnostics.
+
+Lint, workspace type checking, the backend build, and 46 focused backend tests passed. A mocked PostgREST response verified failure recording and confirmed that a rejected reservation makes no embedding request. The PostgreSQL regression fixtures await a disposable `TEST_DATABASE_URL`. No migrations, live ingestion, or OpenAI calls were run. See the [read-only quota checks and retry instructions](knowledge-base.md#quota-reservation-checks).
+
+## Knowledge ingestion budget accounting and diagnostics
+
+The ingestion CLI makes one SDK attempt per embedding batch and now reserves for that attempt. Query embeddings retain their retry allowance. Migration `202612010002_knowledge_quota_reasons.sql` reports chatbot budget, project budget, both budgets, or the rolling embedding rate limit under the existing atomic lock. Historical holds and usage records were preserved. The [quota queries](knowledge-base.md#quota-reservation-checks) show recorded usage separately from admission charges and show which checks block a supplied batch amount.
+
+Lint, workspace type checking, the backend build, and 69 socket-free backend tests passed. The SQL fixtures await a disposable `TEST_DATABASE_URL`. Loopback socket checks are blocked in this environment. No migrations, live ingestion, or OpenAI calls were run. The historical quota failure reason and live balances still require a database snapshot and the denied batch amount.

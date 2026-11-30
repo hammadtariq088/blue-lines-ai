@@ -24,8 +24,9 @@ async function main() {
     const model = env.OPENAI_EMBEDDING_MODEL!;
     await atStage('database-dimensions', () => store.verifyDimensions());
     const report = (error: unknown) => console.error(formatKnowledgeDiagnostic(error, true));
-    const meter = meteredEmbeddings(store, embeddingProvider(createOpenAIClient(env), model, { maxRetries: 0 }), {
-        model, budget: env.OPENAI_DAILY_TOKEN_BUDGET!, usdPerMillion: env.OPENAI_EMBEDDING_USD_PER_MILLION!, report,
+    const retry = { maxRetries: 0 } as const;
+    const meter = meteredEmbeddings(store, embeddingProvider(createOpenAIClient(env), model, retry), {
+        ...retry, model, budget: env.OPENAI_DAILY_TOKEN_BUDGET!, usdPerMillion: env.OPENAI_EMBEDDING_USD_PER_MILLION!, report,
     });
     const stop = new AbortController();
     for (const name of ['SIGTERM', 'SIGINT']) process.once(name, () => stop.abort());
