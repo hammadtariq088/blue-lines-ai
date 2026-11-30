@@ -1,3 +1,4 @@
+import { KnowledgeDiagnostic } from '../knowledge/diagnostics.js';
 import OpenAI from 'openai';
 import { z } from 'zod';
 import type { Env } from '../env.js';
@@ -60,16 +61,19 @@ export function createOpenAIProvider(env: Env, client = createOpenAIClient(env))
 export const EMBEDDING_DIMENSIONS = 1536;
 export type EmbedProvider = (input: string[], signal: AbortSignal) => Promise<{ vectors: number[][]; tokens: number }>;
 
-export function embeddingProvider(client: Pick<OpenAI, 'embeddings'>, model: string): EmbedProvider {
+export function embeddingProvider(client: Pick<OpenAI, 'embeddings'>, model: string, { maxRetries = 1 }: { maxRetries?: 0 | 1 } = {}): EmbedProvider {
     return async (input, signal) => {
         const response = await client.embeddings.create({
             model, input, dimensions: EMBEDDING_DIMENSIONS, encoding_format: 'float',
-        }, { signal, maxRetries: 1 });
+        }, { signal, maxRetries });
         const rows = [...response.data].sort((a, b) => a.index - b.index);
-        if (rows.length !== input.length || rows.some((row, i) => row.index !== i || row.embedding.length !== EMBEDDING_DIMENSIONS ||
+        if (rows.some(row => Array.isArray(row.embedding) && row.embedding.length !== EMBEDDING_DIMENSIONS)) {
+            throw new KnowledgeDiagnostic('embed', 'EMBEDDING_DIMENSIONS');
+        }
+        if (rows.length !== input.length || rows.some((row, i) => row.index !== i || !Array.isArray(row.embedding) ||
             row.embedding.some(value => !Number.isFinite(value)) || !row.embedding.some(value => value !== 0)) ||
             !Number.isSafeInteger(response.usage.prompt_tokens) || response.usage.prompt_tokens < 0) {
-            throw new Error('Unexpected embedding response');
+            throw new KnowledgeDiagnostic('embed', 'EMBEDDING_RESPONSE');
         }
         return { vectors: rows.map(row => row.embedding), tokens: response.usage.prompt_tokens };
     };

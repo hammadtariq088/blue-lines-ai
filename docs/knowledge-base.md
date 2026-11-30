@@ -54,3 +54,20 @@ Base path `/api/organizations/:organizationId/websites/:websiteId/knowledge`. Re
 JSON source writes use `title`, `bot` (UUID), and `type`. Manual and FAQ entries add `text` (up to 5,000 characters). URL and sitemap entries add `location` and `permission: true`. To replace a file, create a new attachment and delete the old source. Retrieval has no external API and runs as part of the private chat flow.
 
 References: [OpenAI embedding dimensions](https://developers.openai.com/api/docs/guides/embeddings) and [Node HTTPS transport](https://nodejs.org/api/https.html).
+
+## Ingestion diagnostics
+
+The worker prints a stage, an error code, and a suggested next step. When available it also prints a recognized upstream code or HTTP status. The output excludes environment values, URLs, raw responses, credentials, and source text.
+
+| Example | Action |
+| --- | --- |
+| `environment/ENV_INVALID` | Review the listed fields in the backend environment. Remove or comment out unused blank optional variables. |
+| `job-claim/JOB_NOT_FOUND` or `JOB_NOT_PENDING` | Refresh the source and inspect its current job. Wait for an active worker or queue a new job as appropriate. |
+| `job-lease/JOB_LEASE_LOST` | Check whether another run, a cancellation, or expiration changed the lease. |
+| `database-dimensions/RPC_SCHEMA` or `DATABASE_DIMENSIONS` | Check the development migration and the 1536-dimensional vector column. |
+| `crawl/DNS_FAILED`, `TLS_FAILED`, or `CRAWL_ROBOTS_DENIED` | Inspect the worker’s network or ask the site owner to verify the crawl policy. |
+| `quota/QUOTA_DENIED` | Check the local chatbot and project budget and rate window before queueing another job. |
+| `embed/OPENAI_QUOTA`, `OPENAI_RATE_LIMIT`, or `EMBEDDING_DIMENSIONS` | Verify provider billing, rate limits, or model compatibility as indicated. |
+| `persist/INDEX_PERSISTENCE` | Check the job status and development database before rerunning. A request failure can leave the outcome uncertain. |
+
+The ingestion command makes one SDK attempt per embedding batch. Failed or uncertain calls can leave a reservation charged. Warnings about usage finalization or job-status writes do not replace the primary error. A failed job-status write can leave a lease active until it expires.

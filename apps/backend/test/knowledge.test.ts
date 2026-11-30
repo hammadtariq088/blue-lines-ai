@@ -45,7 +45,7 @@ describe('bounded crawler and extraction', () => {
         const addresses = vi.fn().mockResolvedValueOnce(['93.184.216.34']).mockResolvedValueOnce(['127.0.0.1']);
         const transport = vi.fn().mockResolvedValue({ status: 302, type: '', location: '/second', body: '' });
         const fetch = safeFetcher(host, 'Fixture', addresses, transport);
-        await expect(fetch(new URL(`https://${host}/`), signal, undefined, 0)).rejects.toThrow('Unsafe website DNS');
+        await expect(fetch(new URL(`https://${host}/`), signal, undefined, 0)).rejects.toMatchObject({ code: 'CRAWL_DNS_RESTRICTED' });
         expect(transport).toHaveBeenCalledOnce();
         expect(transport.mock.calls[0][1]).toBe('93.184.216.34');
     });
@@ -53,10 +53,10 @@ describe('bounded crawler and extraction', () => {
     it('rejects mixed DNS answers and does not follow cross-host redirects', async () => {
         const transport = vi.fn().mockResolvedValue({ status: 302, type: '', location: 'https://other.org/', body: '' });
         await expect(safeFetcher(host, 'Fixture', async () => ['93.184.216.34', '10.0.0.1'], transport)(
-            new URL(`https://${host}/`), signal)).rejects.toThrow('Unsafe website DNS');
+            new URL(`https://${host}/`), signal)).rejects.toMatchObject({ code: 'CRAWL_DNS_RESTRICTED' });
         expect(transport).not.toHaveBeenCalled();
         await expect(safeFetcher(host, 'Fixture', async () => ['93.184.216.34'], transport)(
-            new URL(`https://${host}/`), signal)).rejects.toThrow('outside the approved');
+            new URL(`https://${host}/`), signal)).rejects.toMatchObject({ code: 'CRAWL_URL_REJECTED' });
         expect(transport).toHaveBeenCalledOnce();
     });
 
@@ -108,7 +108,7 @@ describe('knowledge ingestion and retrieval', () => {
         expect(String(request[0])).toContain('/embeddings');
         expect(JSON.parse(String(request[1]?.body))).toMatchObject({ input: ['سلام'], dimensions: 1536, encoding_format: 'float' });
         fetch.mockResolvedValueOnce(Response.json({ data: [{ index: 0, embedding: [1, 2] }], usage: { prompt_tokens: 1 } }));
-        await expect(embed(['wrong dimension'], signal)).rejects.toThrow('Unexpected embedding response');
+        await expect(embed(['wrong dimension'], signal)).rejects.toMatchObject({ code: 'EMBEDDING_DIMENSIONS' });
     });
 
     it('reserves the shared budget before calling OpenAI and logs modeled cost', async () => {
@@ -123,7 +123,7 @@ describe('knowledge ingestion and retrieval', () => {
             mark: ids.source, usage: { inputTokens: 10, model: options.model, estimatedUsd: 0.00001 },
         });
         rpc.mockRejectedValueOnce(new Error('Budget denied'));
-        await expect(meter.embed(scope, ['word'], signal)).rejects.toThrow('Budget denied');
+        await expect(meter.embed(scope, ['word'], signal)).rejects.toMatchObject({ code: 'RPC_UNAVAILABLE' });
         expect(provider).toHaveBeenCalledOnce();
     });
 
@@ -152,7 +152,7 @@ describe('knowledge ingestion and retrieval', () => {
         const rpc = vi.fn().mockResolvedValueOnce({ ...ids, type: 'manual', title: 'Reference', location: null,
             text: 'Existing data', path: null, websiteUrl: 'https://business.example.org', signatures: [] }).mockResolvedValue(null);
         const embed = vi.fn().mockRejectedValue(new Error('Cancelled'));
-        await expect(processKnowledgeJob(ids.source, { rpc, download: vi.fn() }, { embed }, options, signal)).rejects.toThrow('Cancelled');
+        await expect(processKnowledgeJob(ids.source, { rpc, download: vi.fn() }, { embed }, options, signal)).rejects.toMatchObject({ code: 'EMBEDDING_RESPONSE' });
         expect(rpc.mock.calls.map(call => call[1].operation)).toEqual(['claim', 'fail']);
     });
 

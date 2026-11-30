@@ -3,6 +3,7 @@ import { request } from 'node:https';
 import { isIP } from 'node:net';
 import { checkServerIdentity } from 'node:tls';
 import { setTimeout as delay } from 'node:timers/promises';
+import { atStage, KnowledgeDiagnostic } from './diagnostics.js';
 import { decodeEntities, extractHtml } from './content.js';
 
 // All connections are IPv4 and explicitly pinned to a DNS answer.
@@ -25,16 +26,20 @@ export function isPublicAddress(ip: string) {
 const denied = /(^|\/)(?:\.[^/]*|wp-admin|wp-json|wp-login(?:\.php)?|wp-content|wp-includes|xmlrpc\.php|admin(?:istrator)?|checkout|cart|basket|account|my-account|login|log-in|signin|sign-in|register|private|members?|orders?|profile|settings|auth|api|dashboard|customer|secure|mi-cuenta|mon-compte|mein-konto|payment|password|logout|log-out)(?:[/.;_ -]|$)/i;
 
 export function approvedUrl(raw: string, host: string, base?: URL) {
-    const url = new URL(raw, base);
+    let url: URL;
+    try { url = new URL(raw, base); }
+    catch { throw new KnowledgeDiagnostic('crawl', 'CRAWL_URL_REJECTED'); }
     if (url.protocol !== 'https:' || url.hostname !== host || url.username || url.password || url.port ||
         url.hostname.length > 253 || isIP(url.hostname.replace(/^\[|\]$/g, '')) || !url.hostname.includes('.') ||
         /\.(?:localhost|local|internal|test|example|invalid|onion)$/i.test(url.hostname) || url.search || url.href.length > 1800) {
-        throw new Error('URL is outside the approved HTTPS website');
+        throw new KnowledgeDiagnostic('crawl', 'CRAWL_URL_REJECTED');
     }
-    const path = decodeURIComponent(url.pathname).normalize('NFKC');
+    let path: string;
+    try { path = decodeURIComponent(url.pathname).normalize('NFKC'); }
+    catch { throw new KnowledgeDiagnostic('crawl', 'CRAWL_PATH_RESTRICTED'); }
     // eslint-disable-next-line no-control-regex -- Reject path delimiters and control characters after decoding.
     if (/[\\%\u0000-\u001f\u007f]/.test(path) || denied.test(path) || /(?:^|\/)(?:\.\.?)(?:\/|$)/.test(path)) {
-        throw new Error('URL points to a restricted path');
+        throw new KnowledgeDiagnostic('crawl', 'CRAWL_PATH_RESTRICTED');
     }
     url.hash = '';
     return url;
@@ -64,7 +69,7 @@ const pinnedFetch: CrawlTransport = (url, address, agent, signal) => new Promise
         const contentLength = Number(res.headers['content-length'] ?? 0);
         if (contentLength > 512_000 || (res.headers['content-encoding'] && res.headers['content-encoding'] !== 'identity')) {
             res.destroy();
-            reject(new Error('Unsupported or oversized website response'));
+            reject(new KnowledgeDiagnostic('crawl', 'CRAWL_RESPONSE_UNSUPPORTED', undefined, status));
             return;
         }
         const buffers: Buffer[] = [];
@@ -72,16 +77,16 @@ const pinnedFetch: CrawlTransport = (url, address, agent, signal) => new Promise
         res.on('data', (chunk: Buffer) => {
             length += chunk.length;
             if (length > 512_000) {
-                res.destroy(new Error('Website response exceeded byte limit'));
+                res.destroy(new KnowledgeDiagnostic('crawl', 'CRAWL_RESPONSE_UNSUPPORTED'));
                 return;
             }
             buffers.push(chunk);
         });
-        res.on('error', reject);
-        res.on('aborted', () => reject(new Error('Website response was interrupted')));
+        res.on('error', error => reject(abort.aborted ? abort.reason : error));
+        res.on('aborted', () => reject(abort.aborted ? abort.reason : new KnowledgeDiagnostic('crawl', 'HTTPS_FAILED')));
         res.on('end', () => resolve({ status, type, location, robots, body: Buffer.concat(buffers).toString('utf8') }));
     });
-    req.on('error', reject);
+    req.on('error', error => reject(abort.aborted ? abort.reason : error));
     req.end();
 });
 
@@ -105,16 +110,23 @@ export function safeFetcher(host: string, agent: string,
         for (let redirects = 0; redirects <= 3; redirects++) {
             signal.throwIfAborted();
             if (redirects > 0) await delay(redirectDelay, undefined, { signal });
-            if (!allow(url)) throw new Error('Target is disallowed by robots.txt');
-            const addresses = await resolveWithDeadline(resolveAddress, host, signal);
+            if (!allow(url)) throw new KnowledgeDiagnostic('crawl', 'CRAWL_ROBOTS_DENIED');
+            let addresses: string[];
+            try { addresses = await atStage('crawl', () => resolveWithDeadline(resolveAddress, host, signal)); }
+            catch (error) {
+                if (error instanceof KnowledgeDiagnostic && error.code === 'HTTPS_FAILED' && !signal.aborted) {
+                    throw new KnowledgeDiagnostic('crawl', 'DNS_FAILED');
+                }
+                throw error;
+            }
             signal.throwIfAborted();
-            if (!addresses.length || addresses.some(address => !isPublicAddress(address))) throw new Error('Unsafe website DNS response');
-            const result = await transport(url, addresses[0], agent, signal);
+            if (!addresses.length || addresses.some(address => !isPublicAddress(address))) throw new KnowledgeDiagnostic('crawl', 'CRAWL_DNS_RESTRICTED');
+            const result = await atStage('crawl', () => transport(url, addresses[0], agent, signal));
             if (![301, 302, 303, 307, 308].includes(result.status)) return { ...result, url };
-            if (!result.location) throw new Error('Invalid redirect');
+            if (!result.location) throw new KnowledgeDiagnostic('crawl', 'CRAWL_REDIRECT');
             url = approvedUrl(result.location, host, url);
         }
-        throw new Error('Website redirect limit exceeded');
+        throw new KnowledgeDiagnostic('crawl', 'CRAWL_REDIRECT');
     };
 }
 
@@ -159,7 +171,7 @@ export function robotsPolicy(text: string, bot = 'bluelinesai') {
     const selected = exact.length ? exact : groups.filter(row => row.agents.includes('*'));
     const candidateRules = selected.flatMap(row => row.rules).filter(row => row.pattern.startsWith('/'));
     if (candidateRules.length > 512 || candidateRules.some(row => row.pattern.length > 512)) {
-        throw new Error('Robots policy exceeds processing limits');
+        throw new KnowledgeDiagnostic('crawl', 'CRAWL_ROBOTS_LIMIT');
     }
     const rules = candidateRules.map(row => ({ ...row, specificity: row.pattern.replace(/[*$]/g, '').length }));
     return {
@@ -176,7 +188,7 @@ export function robotsPolicy(text: string, bot = 'bluelinesai') {
 }
 
 export function sitemapLinks(xml: string) {
-    if (/<!DOCTYPE|<!ENTITY/i.test(xml) || !/<(?:sitemapindex|urlset)\b/i.test(xml)) throw new Error('Unsupported sitemap format');
+    if (/<!DOCTYPE|<!ENTITY/i.test(xml) || !/<(?:sitemapindex|urlset)\b/i.test(xml)) throw new KnowledgeDiagnostic('crawl', 'CRAWL_SITEMAP_UNSUPPORTED');
     return {
         index: /<sitemapindex\b/i.test(xml),
         urls: [...xml.matchAll(/<loc\b[^>]*>([^<]{1,1800})<\/loc\s*>/gi)].slice(0, 75).map(match => decodeEntities(match[1].trim())),
@@ -195,17 +207,27 @@ export async function crawl(
     const robotsUrl = approvedUrl(`https://${host}/robots.txt`, host);
     const robots = await fetch(robotsUrl, signal);
     if (robots.status !== 404 && (robots.status !== 200 || !['text/plain', ''].includes(robots.type) || robots.body.length > 150_000)) {
-        throw new Error('Website robots policy could not be verified');
+        throw new KnowledgeDiagnostic('crawl', 'CRAWL_ROBOTS_UNVERIFIED', undefined, robots.status);
     }
     const policy = robotsPolicy(robots.status === 404 ? '' : robots.body);
-    if (policy.delay > 5) throw new Error('Website crawl delay exceeds the supported limit');
+    if (policy.delay > 5) throw new KnowledgeDiagnostic('crawl', 'CRAWL_ROBOTS_LIMIT');
     const wait = Math.max(750, policy.delay * 1000);
+    let skipped: KnowledgeDiagnostic | undefined;
+    const note = (error: KnowledgeDiagnostic) => { skipped ??= error; };
+    function allowedContent(res: FetchResult, mediaTypes: string[]) {
+        if (res.status !== 200) note(new KnowledgeDiagnostic('crawl', 'CRAWL_HTTP_STATUS', undefined, res.status));
+        else if (!mediaTypes.includes(res.type)) note(new KnowledgeDiagnostic('crawl', 'CRAWL_RESPONSE_UNSUPPORTED'));
+        else if (/\b(?:noindex|nofollow|noai|none)\b/i.test(res.robots ?? '')) note(new KnowledgeDiagnostic('crawl', 'CRAWL_ROBOTS_DENIED'));
+        else return true;
+        return false;
+    }
     const documentQueue: URL[] = sitemap ? [] : [start];
     const sitemapQueue: URL[] = sitemap ? [start] : [];
     function enqueue(raw: string, base: URL, queue: URL[]) {
         try {
             const url = approvedUrl(raw, host, base);
-            if (queue.length < 75 && policy.allows(url)) queue.push(url);
+            if (!policy.allows(url)) note(new KnowledgeDiagnostic('crawl', 'CRAWL_ROBOTS_DENIED'));
+            else if (queue.length < 75) queue.push(url);
         } catch { /* Skip unapproved links. */ }
     }
     if (sitemap) {
@@ -215,28 +237,38 @@ export async function crawl(
     const seen = new Set<string>();
     for (let i = 0; sitemapQueue.length && i < 4; i++) {
         const url = sitemapQueue.shift()!;
-        if (seen.has(url.href) || !policy.allows(url)) continue;
+        if (seen.has(url.href)) continue;
+        if (!policy.allows(url)) {
+            note(new KnowledgeDiagnostic('crawl', 'CRAWL_ROBOTS_DENIED'));
+            continue;
+        }
         seen.add(url.href);
         await delay(wait, undefined, { signal });
         const res = await fetch(url, signal, policy.allows, wait);
-        if (res.status !== 200 || !['text/xml','application/xml','text/plain'].includes(res.type) ||
-            /\b(?:noindex|nofollow|noai|none)\b/i.test(res.robots ?? '')) continue;
+        if (!allowedContent(res, ['text/xml','application/xml','text/plain'])) continue;
         const result = sitemapLinks(res.body);
         for (const link of result.urls) enqueue(link, res.url, result.index ? sitemapQueue : documentQueue);
     }
     const documents: KnowledgeText[] = [];
     for (let i = 0; documentQueue.length && i < maxPages; i++) {
         const url = documentQueue.shift()!;
-        if (seen.has(url.href) || !policy.allows(url)) continue;
+        if (seen.has(url.href)) continue;
+        if (!policy.allows(url)) {
+            note(new KnowledgeDiagnostic('crawl', 'CRAWL_ROBOTS_DENIED'));
+            continue;
+        }
         seen.add(url.href);
         await delay(wait, undefined, { signal });
         const res = await fetch(url, signal, policy.allows, wait);
-        if (res.status !== 200 || res.type !== 'text/html' || /\b(?:noindex|nofollow|noai|none)\b/i.test(res.robots ?? '')) continue;
+        if (!allowedContent(res, ['text/html'])) continue;
         const document = extractHtml(res.body);
-        if (document.restricted) continue;
+        if (document.restricted) {
+            note(new KnowledgeDiagnostic('crawl', 'CRAWL_ROBOTS_DENIED'));
+            continue;
+        }
         if (document.text) documents.push({ title: document.title || res.url.pathname, text: document.text, url: res.url.href });
         if (!sitemap) for (const link of document.links) enqueue(link, res.url, documentQueue);
     }
-    if (!documents.length) throw new Error('No approved website content was available');
+    if (!documents.length) throw skipped ?? new KnowledgeDiagnostic('crawl', 'CRAWL_NO_CONTENT');
     return documents;
 }

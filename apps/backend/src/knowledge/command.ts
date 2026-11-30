@@ -1,38 +1,43 @@
 import { z } from 'zod';
-import { readEnv } from '../env.js';
 import { createOpenAIClient, embeddingProvider } from '../chat/openai.js';
 import { createKnowledgeStore, meteredEmbeddings } from './store.js';
 import { processKnowledgeJob } from './worker.js';
+import { atStage, formatKnowledgeDiagnostic, KnowledgeDiagnostic, readKnowledgeCommandEnv } from './diagnostics.js';
 
 async function main() {
-    const env = readEnv();
     const [arg, extra] = process.argv.slice(2);
-    if (!arg || extra) throw new Error('Pass exactly one queued job UUID or --cleanup');
-    const store = createKnowledgeStore(env);
-    if (arg === '--cleanup') {
-        const paths = z.array(z.string()).max(20).parse(await store.rpc('knowledge_cleanup', { operation: 'list', item: null }));
-        for (const path of paths) await store.cleanup(path);
-        console.info(`Cleaned up ${paths.length} queued attachments`);
+    const cleanup = arg === '--cleanup';
+    if (!arg || extra !== undefined || (!cleanup && !z.uuid().safeParse(arg).success)) {
+        throw new KnowledgeDiagnostic('arguments', 'INVALID_ARGUMENT');
+    }
+    const env = readKnowledgeCommandEnv(process.env, cleanup);
+    const store = await atStage('environment', async () => createKnowledgeStore(env));
+    if (cleanup) {
+        const count = await atStage('cleanup', async () => {
+            const paths = z.array(z.string()).max(20).parse(await store.rpc('knowledge_cleanup', { operation: 'list', item: null }));
+            for (const path of paths) await store.cleanup(path);
+            return paths.length;
+        });
+        console.info(`Cleaned up ${count} queued attachments`);
         return;
     }
-    if (env.KNOWLEDGE_INGESTION_ENABLED !== 'true') throw new Error('Private knowledge ingestion is disabled');
-    const job = z.uuid().parse(arg);
     const model = env.OPENAI_EMBEDDING_MODEL!;
-    await store.verifyDimensions();
-    const meter = meteredEmbeddings(store, embeddingProvider(createOpenAIClient(env), model), {
-        model, budget: env.OPENAI_DAILY_TOKEN_BUDGET!, usdPerMillion: env.OPENAI_EMBEDDING_USD_PER_MILLION!,
+    await atStage('database-dimensions', () => store.verifyDimensions());
+    const report = (error: unknown) => console.error(formatKnowledgeDiagnostic(error, true));
+    const meter = meteredEmbeddings(store, embeddingProvider(createOpenAIClient(env), model, { maxRetries: 0 }), {
+        model, budget: env.OPENAI_DAILY_TOKEN_BUDGET!, usdPerMillion: env.OPENAI_EMBEDDING_USD_PER_MILLION!, report,
     });
     const stop = new AbortController();
     for (const name of ['SIGTERM', 'SIGINT']) process.once(name, () => stop.abort());
-    await processKnowledgeJob(job, store, meter, {
+    await processKnowledgeJob(arg, store, meter, {
         model, size: env.KNOWLEDGE_CHUNK_SIZE ?? 1000, overlap: env.KNOWLEDGE_CHUNK_OVERLAP ?? 120,
         crawlContact: env.KNOWLEDGE_CRAWL_ENABLED === 'true' ? env.KNOWLEDGE_CRAWL_CONTACT : undefined,
-        maxPages: env.KNOWLEDGE_CRAWL_MAX_PAGES ?? 4, pdfCommand: env.KNOWLEDGE_PDFTOTEXT,
+        maxPages: env.KNOWLEDGE_CRAWL_MAX_PAGES ?? 4, pdfCommand: env.KNOWLEDGE_PDFTOTEXT, report,
     }, stop.signal);
     console.info('Knowledge job completed');
 }
 
-main().catch(() => {
-    console.error('Knowledge command failed. Check development enablement, job status, quota, database, and network configuration.');
+main().catch(error => {
+    console.error(formatKnowledgeDiagnostic(error));
     process.exitCode = 1;
 });

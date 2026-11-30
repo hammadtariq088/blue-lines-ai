@@ -1,8 +1,10 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { createClient } from '@supabase/supabase-js';
 import { z } from 'zod';
 import { EMBEDDING_DIMENSIONS, type EmbedProvider } from '../chat/openai.js';
 import type { Env } from '../env.js';
 import { HttpError } from '../http-error.js';
+import { atStage, diagnose, KnowledgeDiagnostic, KnowledgeRpcFailure } from './diagnostics.js';
 import { MAX_FILE_BYTES } from './content.js';
 
 const bucket = 'knowledge-documents';
@@ -25,25 +27,41 @@ export function createKnowledgeStore(env: Env) {
     if (env.KNOWLEDGE_ENABLED !== 'true' || env.NODE_ENV !== 'development' || !env.SUPABASE_CHAT_RPC_SERVICE_KEY) {
         throw new Error('Private knowledge base is disabled');
     }
+    const rpcResponse = new AsyncLocalStorage<{ status?: number }>();
     const db = createClient(env.SUPABASE_URL, env.SUPABASE_CHAT_RPC_SERVICE_KEY, {
         auth: { persistSession: false, autoRefreshToken: false },
         global: { fetch: (url, init) => {
             const timeout = AbortSignal.timeout(15_000);
             const signal = init?.signal ? AbortSignal.any([timeout, init.signal]) : timeout;
-            return fetch(url, { ...init, signal });
+            return fetch(url, { ...init, signal }).then(response => {
+                const context = rpcResponse.getStore();
+                if (context) context.status = response.status;
+                return response;
+            }, error => {
+                if (signal.aborted) throw signal.reason;
+                throw error;
+            });
         } },
     });
     const rpc = async (name: string, args: Record<string, unknown> = {}, signal?: AbortSignal): Promise<unknown> => {
-        const query = db.rpc(name, args);
-        const { data, error } = await (signal ? query.abortSignal(signal) : query);
-        if (error) throw knowledgeRpcError(error.code);
-        return data;
+        const info: { status?: number } = {};
+        return rpcResponse.run(info, async () => {
+            try {
+                const query = db.rpc(name, args).throwOnError();
+                const { data } = await (signal ? query.abortSignal(signal) : query);
+                return data;
+            } catch (error) {
+                const raw = typeof error === 'object' && error !== null ? Reflect.get(error, 'code') : undefined;
+                const response = knowledgeRpcError(typeof raw === 'string' ? raw : '');
+                throw new KnowledgeRpcFailure(response.status, response.message, error, info.status);
+            }
+        });
     };
     return {
         rpc,
         async verifyDimensions() {
             if (await rpc('knowledge_dimensions') !== EMBEDDING_DIMENSIONS) {
-                throw new Error('The installed vector column does not match the required 1536 dimensions');
+                throw new KnowledgeDiagnostic('database-dimensions', 'DATABASE_DIMENSIONS');
             }
         },
         async upload(path: string, data: Buffer, contentType: string) {
@@ -86,7 +104,7 @@ export type KnowledgeStore = ReturnType<typeof createKnowledgeStore>;
 
 export function meteredEmbeddings(
     store: Pick<KnowledgeStore, 'rpc'>, provider: EmbedProvider,
-    options: { model: string; budget: number; usdPerMillion: number },
+    options: { model: string; budget: number; usdPerMillion: number; report?: (error: KnowledgeDiagnostic) => void },
 ) {
     function reserve(scope: EmbedScope, amount: number, mode: 'embedding' | 'context', signal: AbortSignal) {
         return store.rpc('knowledge_reserve', {
@@ -98,7 +116,10 @@ export function meteredEmbeddings(
         async embed(scope: EmbedScope, inputs: string[], signal: AbortSignal) {
             const bytes = inputs.reduce((sum, item) => sum + Buffer.byteLength(item), 0);
             if (!inputs.length || inputs.length > 8 || bytes > 48_000) throw new Error('Invalid embedding batch');
-            const mark = z.uuid().parse(await reserve(scope, 2 * (bytes + 32 * inputs.length), 'embedding', signal));
+            const hold = await atStage('quota', () => reserve(scope, 2 * (bytes + 32 * inputs.length), 'embedding', signal));
+            const parsed = z.uuid().safeParse(hold);
+            if (!parsed.success) throw new KnowledgeDiagnostic('quota', 'QUOTA_RESPONSE_INVALID');
+            const mark = parsed.data;
             let usage: Record<string, unknown> = { model: options.model };
             try {
                 signal.throwIfAborted();
@@ -107,7 +128,9 @@ export function meteredEmbeddings(
                 return embedded.vectors;
             } finally {
                 // Missing terminal data never refunds a reservation.
-                await store.rpc('knowledge_embed_finish', { mark, usage }).catch(() => {});
+                await store.rpc('knowledge_embed_finish', { mark, usage }).catch(error => {
+                    options.report?.(diagnose('usage-finalize', error));
+                });
             }
         },
         async context(scope: EmbedScope, instructions: string, signal: AbortSignal) {
