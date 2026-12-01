@@ -10,7 +10,7 @@ import { MAX_FILE_BYTES } from './content.js';
 const bucket = 'knowledge-documents';
 const storagePath = z.string().regex(/^[0-9a-f-]{36}\/[0-9a-f-]{36}\/[0-9a-f-]{36}\.(?:pdf|txt)$/i);
 export type KnowledgeScope = { tenant: string; site: string; actor: string };
-export type EmbedScope = KnowledgeScope & { bot: string; thread?: string; job?: string; run?: string };
+export type EmbedScope = KnowledgeScope & { bot: string; thread?: string; job?: string; run?: string; turn?: string };
 
 export function knowledgeRpcError(code: string) {
     switch (code) {
@@ -106,7 +106,14 @@ export function meteredEmbeddings(
     store: Pick<KnowledgeStore, 'rpc'>, provider: EmbedProvider,
     options: { model: string; budget: number; usdPerMillion: number; maxRetries?: 0 | 1; report?: (error: KnowledgeDiagnostic) => void },
 ) {
+    const attempts = 1 + (options.maxRetries ?? 0);
     function reserve(scope: EmbedScope, amount: number, mode: 'embedding' | 'context', signal: AbortSignal) {
+        if (mode === 'context' && scope.thread && scope.turn) {
+            return store.rpc('chat_test_reserve_context', {
+                tenant: scope.tenant, site: scope.site, actor: scope.actor, bot: scope.bot, thread: scope.thread,
+                turn: scope.turn, project_limit: options.budget, amount,
+            }, signal).catch(error => { throw diagnose('quota', error, amount); });
+        }
         return store.rpc('knowledge_reserve', {
             tenant: scope.tenant, site: scope.site, actor: scope.actor, bot: scope.bot, thread: scope.thread ?? null,
             job: scope.job ?? null, run: scope.run ?? null, project_limit: options.budget, amount, mode,
@@ -116,7 +123,6 @@ export function meteredEmbeddings(
         async embed(scope: EmbedScope, inputs: string[], signal: AbortSignal) {
             const bytes = inputs.reduce((sum, item) => sum + Buffer.byteLength(item), 0);
             if (!inputs.length || inputs.length > 8 || bytes > 48_000) throw new Error('Invalid embedding batch');
-            const attempts = 1 + (options.maxRetries ?? 1);
             const hold = await reserve(scope, attempts * (bytes + 32 * inputs.length), 'embedding', signal);
             const parsed = z.uuid().safeParse(hold);
             if (!parsed.success) throw new KnowledgeDiagnostic('quota', 'QUOTA_RESPONSE_INVALID');
@@ -125,7 +131,8 @@ export function meteredEmbeddings(
             try {
                 signal.throwIfAborted();
                 const embedded = await provider(inputs, signal);
-                usage = { ...usage, inputTokens: embedded.tokens, estimatedUsd: embedded.tokens * options.usdPerMillion / 1_000_000 };
+                usage = { ...usage, inputTokens: embedded.tokens, singleAttempt: attempts === 1,
+                    estimatedUsd: embedded.tokens * options.usdPerMillion / 1_000_000 };
                 return embedded.vectors;
             } finally {
                 // Missing terminal data never refunds a reservation.
@@ -135,7 +142,7 @@ export function meteredEmbeddings(
             }
         },
         async context(scope: EmbedScope, instructions: string, signal: AbortSignal) {
-            await reserve(scope, 2 * (Buffer.byteLength(instructions) + 256), 'context', signal);
+            await reserve(scope, (scope.turn ? 1 : 2) * (Buffer.byteLength(instructions) + 256), 'context', signal);
         },
     };
 }

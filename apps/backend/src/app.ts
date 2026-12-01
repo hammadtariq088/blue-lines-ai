@@ -133,7 +133,9 @@ export function createApp(env: Env, authenticate?: Authenticator, configureInter
             status?: number;
         })?.status === 413 ? 413 : error instanceof SyntaxError ? 400 : 500;
         const message = error instanceof ZodError ? 'Invalid request' : error instanceof HttpError ? error.message : status === 400 ? 'Malformed JSON' : status === 413 ? 'Request too large' : 'Internal server error';
-        res.status(status).json({ error: { message, requestId: res.locals.requestId, ...(error instanceof ZodError ? { fields: error.issues.map(i => ({ path: i.path.join('.'), message: i.message })) } : {}) } });
+        res.status(status).json({ error: { message, requestId: res.locals.requestId,
+            ...(error instanceof HttpError && error.details ? { details: error.details } : {}),
+            ...(error instanceof ZodError ? { fields: error.issues.map(i => ({ path: i.path.join('.'), message: i.message })) } : {}) } });
     });
     return app;
 }

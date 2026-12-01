@@ -28,7 +28,7 @@ export function openAIProvider(client: SDK, model: string): ChatProvider {
     return async function* ({ instructions, input, maxOutput }, signal) {
         const stream = await client.responses.create({
             model, instructions, input, max_output_tokens: maxOutput, stream: true, store: false, tools: [],
-        }, { signal, maxRetries: 1 });
+        }, { signal, maxRetries: 0 });
         for await (const raw of stream) {
             const event = responseEvent.parse(raw);
             if ((event.type === 'response.output_text.delta' || event.type === 'response.refusal.delta') && event.delta) {
@@ -61,7 +61,7 @@ export function createOpenAIProvider(env: Env, client = createOpenAIClient(env))
 export const EMBEDDING_DIMENSIONS = 1536;
 export type EmbedProvider = (input: string[], signal: AbortSignal) => Promise<{ vectors: number[][]; tokens: number }>;
 
-export function embeddingProvider(client: Pick<OpenAI, 'embeddings'>, model: string, { maxRetries = 1 }: { maxRetries?: 0 | 1 } = {}): EmbedProvider {
+export function embeddingProvider(client: Pick<OpenAI, 'embeddings'>, model: string, { maxRetries = 0 }: { maxRetries?: 0 | 1 } = {}): EmbedProvider {
     return async (input, signal) => {
         const response = await client.embeddings.create({
             model, input, dimensions: EMBEDDING_DIMENSIONS, encoding_format: 'float',

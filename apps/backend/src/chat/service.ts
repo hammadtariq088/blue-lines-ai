@@ -24,9 +24,13 @@ export function buildInstructions(business: string, instructions: string, contac
 
 export function estimateUsage(usage: Usage, model: string, inputRate: number, outputRate: number) {
     return {
-        model, inputTokens: usage.input_tokens, outputTokens: usage.output_tokens,
+        model, inputTokens: usage.input_tokens, outputTokens: usage.output_tokens, singleAttempt: true as const,
         estimatedUsd: (usage.input_tokens * inputRate + usage.output_tokens * outputRate) / 1_000_000,
     };
+}
+
+export function unusedChatUsage(model: string) {
+    return { model, inputTokens: 0, outputTokens: 0, singleAttempt: true as const, estimatedUsd: 0 };
 }
 
 function nextEvent<T>(iterator: AsyncIterator<T>, signal: AbortSignal): Promise<IteratorResult<T>> {

@@ -11,7 +11,7 @@ import type { Env } from '../env.js';
 import { HttpError } from '../http-error.js';
 import { reservationSchema } from '../chat/routes.js';
 import type { ChatProvider, EmbedProvider } from '../chat/openai.js';
-import { buildInstructions, estimateUsage, privateOutputGuard, privatePolicy, streamReply } from '../chat/service.js';
+import { buildInstructions, estimateUsage, privateOutputGuard, privatePolicy, streamReply, unusedChatUsage } from '../chat/service.js';
 import { createRetrieval, noKnowledgeReply, type Retrieve } from '../knowledge/retrieve.js';
 import { meteredEmbeddings } from '../knowledge/store.js';
 import { visitorTokens, type VisitorScope } from './tokens.js';
@@ -127,7 +127,7 @@ export function registerWidget(app: Express, options: Options, rpc: Rpc) {
             signal.throwIfAborted();
             if (!res.write(`event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`)) await once(res, 'drain', { signal });
         };
-        let metering: object = { model: options.model };
+        let metering: object = unusedChatUsage(options.model);
         let saved = false;
         try {
             if (res.destroyed) disconnect.abort();
@@ -136,17 +136,18 @@ export function registerWidget(app: Express, options: Options, rpc: Rpc) {
             res.flushHeaders();
             await send('ready', {});
             const evidence = options.retrieve ? await options.retrieve(scope, turn)(
-                { tenant: scope.tenant, site: scope.site, bot: scope.bot, actor: scope.session, thread: scope.session }, message, signal,
+                { tenant: scope.tenant, site: scope.site, bot: scope.bot, actor: scope.session, thread: scope.session, turn }, message, signal,
             ) : undefined;
             if (evidence && !evidence.citations.length) {
                 const answer = noKnowledgeReply(message, settings.contact || settings.supportMessage || '', settings.language);
-                await finish('completed', answer, { model: options.model, inputTokens: 0, outputTokens: 0, estimatedUsd: 0 });
+                await finish('completed', answer, metering);
                 saved = true;
                 await send('delta', { text: answer });
                 await send('done', { citations: [] });
                 return;
             }
             const guard = privateOutputGuard([privatePolicy, settings.instructions], text => send('delta', { text }));
+            metering = { model: options.model };
             const result = await streamReply(options.provider ?? mockReply(settings.language), {
                 instructions: buildInstructions(business, settings.instructions, settings.contact, settings) + '\n' + (evidence?.instructions ?? ''),
                 input: [...prior, { role: 'user', content: evidence?.input ?? message }],
@@ -203,6 +204,8 @@ export function createDevelopmentWidget(env: Env, provider?: ChatProvider, embed
                     { ...args, query_vector: p.query_vector, embedding_model: p.embedding_model, threshold: p.threshold }, signal);
                 if (name === 'knowledge_reserve') return rpc('widget_reserve',
                     { ...args, turn, amount: p.amount, project_limit: p.project_limit, mode: p.mode }, signal);
+                if (name === 'chat_test_reserve_context') return rpc('widget_reserve',
+                    { ...args, turn, amount: p.amount, project_limit: p.project_limit, mode: 'context' }, signal);
                 if (name === 'knowledge_embed_finish') return rpc(name, p, signal);
                 throw new Error('Unexpected widget retrieval operation');
             };

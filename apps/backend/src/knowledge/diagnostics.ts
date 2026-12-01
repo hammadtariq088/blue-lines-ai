@@ -1,4 +1,5 @@
 import OpenAI from 'openai';
+import { chatQuotaError } from '../chat/quota.js';
 import { envSchema } from '../env.js';
 import { HttpError } from '../http-error.js';
 
@@ -83,12 +84,13 @@ const quotaCodes = new Map<unknown, Code>([
 
 export class KnowledgeDiagnostic extends Error {
     constructor(readonly stage: Stage, readonly code: Code, readonly upstream?: string,
-        readonly status?: number, readonly fields: readonly string[] = [], readonly requestedTokens?: number) {
+        readonly status?: number, readonly fields: readonly string[] = [], readonly requestedTokens?: number,
+        readonly quotaError?: HttpError) {
         super(messages[code]);
     }
 }
 
-function property(error: unknown, field: 'cause' | 'code' | 'name' | 'message') {
+function property(error: unknown, field: 'cause' | 'code' | 'name' | 'message' | 'details') {
     return typeof error === 'object' && error !== null ? Reflect.get(error, field) : undefined;
 }
 
@@ -108,13 +110,22 @@ export class KnowledgeRpcFailure extends HttpError {
     readonly upstream?: string;
     readonly websiteChanged: boolean;
     readonly quotaCode?: Code;
+    readonly quotaError?: HttpError;
     readonly transport?: { code: Code; upstream?: string };
     constructor(status: number, message: string, error: unknown, readonly remoteStatus?: number) {
         super(status, message);
         const raw = property(error, 'code');
         this.upstream = typeof raw === 'string' && rpcCodes.has(raw) ? raw : undefined;
         this.websiteChanged = this.upstream === '55P03' && property(error, 'message') === 'knowledge_website_changed';
-        if (this.upstream === '54000') this.quotaCode = quotaCodes.get(property(error, 'message')) ?? 'QUOTA_DENIED';
+        if (this.upstream === '54000') {
+            const message = property(error, 'message');
+            const details = property(error, 'details');
+            this.quotaCode = quotaCodes.get(message) ?? 'QUOTA_DENIED';
+            if (this.quotaCode !== 'QUOTA_DENIED') {
+                this.quotaError = chatQuotaError(typeof message === 'string' ? message : undefined,
+                    typeof details === 'string' ? details : undefined);
+            }
+        }
         this.transport = network(error);
     }
 }
@@ -136,7 +147,7 @@ export function diagnose(stage: Stage, error: unknown, requestedTokens?: number)
             : upstream === '22023' ? 'RPC_INPUT'
             : error.transport?.code ?? (stage === 'persist' ? 'INDEX_PERSISTENCE' : 'RPC_UNAVAILABLE');
         return new KnowledgeDiagnostic(stage, code, upstream ?? error.transport?.upstream, error.remoteStatus,
-            [], stage === 'quota' && error.quotaCode ? requestedTokens : undefined);
+            [], stage === 'quota' && error.quotaCode ? requestedTokens : undefined, stage === 'quota' ? error.quotaError : undefined);
     }
     if (stage === 'embed' && error instanceof OpenAI.APIError) {
         const upstream = typeof error.code === 'string' && openaiCodes.has(error.code) ? error.code : undefined;

@@ -1,5 +1,6 @@
 import { browserClient } from './supabase/browser';
 import { publicEnv } from './env';
+import { describeChatError } from './chat-error';
 
 export async function apiFetch(path: string, options: RequestInit = {}) {
     const { data: { session } } = await browserClient().auth.getSession();
@@ -16,7 +17,8 @@ export async function apiFetch(path: string, options: RequestInit = {}) {
         const message = response.status === 404 && path.includes('/internal-chat')
             ? 'Private chat is disabled or this record is unavailable.'
             : body?.error?.message ?? 'Request failed';
-        throw new Error(message);
+        throw new Error(response.status === 429 && path.includes('/internal-chat')
+            ? describeChatError(message, body?.error?.details) : message);
     }
     return response;
 }

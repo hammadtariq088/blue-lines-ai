@@ -1,4 +1,5 @@
 import { apiFetch } from './api';
+import { describeChatError } from './chat-error';
 
 export async function sendChat(
     path: string, message: string, signal: AbortSignal, onText: (text: string) => void,
@@ -24,7 +25,8 @@ export async function sendChat(
                 if (event === 'event: delta' && typeof payload.text === 'string') onText(payload.text);
                 if (event === 'event: done') return { limited: payload.limited === true };
                 if (event === 'event: error') throw new Error(
-                    typeof payload.message === 'string' ? payload.message : 'The reply could not be completed.',
+                    describeChatError(typeof payload.message === 'string' ? payload.message : 'The reply could not be completed.',
+                        payload.details),
                 );
             }
             if (pending.length > 100_000) throw new Error('Invalid chat response.');

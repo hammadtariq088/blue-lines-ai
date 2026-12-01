@@ -117,14 +117,24 @@ describe('knowledge ingestion and retrieval', () => {
         const meter = meteredEmbeddings({ rpc }, provider, { model: options.model, budget: 10000, usdPerMillion: 1 });
         const scope = { tenant: ids.tenant, site: ids.site, bot: ids.bot, actor: ids.actor, thread: ids.thread };
         await expect(meter.embed(scope, ['word'], signal)).resolves.toEqual([vector]);
-        expect(rpc).toHaveBeenNthCalledWith(1, 'knowledge_reserve', expect.objectContaining({ ...scope, mode: 'embedding', amount: 72 }), signal);
+        expect(rpc).toHaveBeenNthCalledWith(1, 'knowledge_reserve', expect.objectContaining({ ...scope, mode: 'embedding', amount: 36 }), signal);
         expect(rpc.mock.invocationCallOrder[0]).toBeLessThan(provider.mock.invocationCallOrder[0]);
         expect(rpc).toHaveBeenLastCalledWith('knowledge_embed_finish', {
-            mark: ids.source, usage: { inputTokens: 10, model: options.model, estimatedUsd: 0.00001 },
+            mark: ids.source, usage: { inputTokens: 10, model: options.model, singleAttempt: true, estimatedUsd: 0.00001 },
         });
         rpc.mockRejectedValueOnce(new Error('Budget denied'));
         await expect(meter.embed(scope, ['word'], signal)).rejects.toMatchObject({ code: 'RPC_UNAVAILABLE' });
         expect(provider).toHaveBeenCalledOnce();
+    });
+
+    it('links RAG context to the chat turn and reserves its overhead once', async () => {
+        const rpc = vi.fn().mockResolvedValue(null);
+        const provider = vi.fn();
+        const meter = meteredEmbeddings({ rpc }, provider, { model: options.model, budget: 10000, usdPerMillion: 1 });
+        const scope = { tenant: ids.tenant, site: ids.site, bot: ids.bot, actor: ids.actor, thread: ids.thread, turn: ids.source };
+        await meter.context(scope, 'evidence', signal);
+        expect(rpc).toHaveBeenCalledWith('chat_test_reserve_context', { ...scope, amount: 264, project_limit: 10000 }, signal);
+        expect(provider).not.toHaveBeenCalled();
     });
 
     it('reserves UTF-8 bytes for one ingestion attempt, including per-chunk overhead', async () => {

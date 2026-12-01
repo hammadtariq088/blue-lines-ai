@@ -5,6 +5,7 @@ import { MessagesSquare, Plus } from 'lucide-react';
 import { api } from '@/lib/api';
 import { sendChat } from '@/lib/chat-stream';
 import { Button } from './ui/button';
+import { AiUsage } from './ai-usage';
 import { Empty, LoadError, Skeleton, panel } from './dashboard-ui';
 
 type BotRow = { id: string; name: string; status: string };
@@ -24,7 +25,7 @@ function MessageBubble({ role, text, citations }: { role: Message['role']; text:
     </article>;
 }
 
-function Transcript({ path, thread }: { path: string; thread: Thread }) {
+function Transcript({ path, thread, onSettled }: { path: string; thread: Thread; onSettled: () => void }) {
     const [rows, setRows] = useState<Message[]>();
     const [partial, setPartial] = useState('');
     const [pendingMessage, setPendingMessage] = useState('');
@@ -73,6 +74,7 @@ function Transcript({ path, thread }: { path: string; thread: Thread }) {
             setPendingMessage('');
             setPartial('');
             stream.current = null;
+            onSettled();
         }
     }
 
@@ -107,6 +109,7 @@ export function SessionList({ bot, base }: { bot: BotRow; base: string }) {
     const [selected, setSelected] = useState('');
     const [error, setError] = useState('');
     const [busy, setBusy] = useState(false);
+    const [usageRevision, setUsageRevision] = useState(0);
     const path = `${base}/${bot.id}/conversations`;
 
     const refresh = useCallback(async (signal?: AbortSignal) => {
@@ -150,8 +153,10 @@ export function SessionList({ bot, base }: { bot: BotRow; base: string }) {
                 </label>}
                 {threads?.length === 0 && <p className="text-sm text-muted-foreground">No conversations yet.</p>}
             </section>
-            {thread ? <Transcript key={`${thread.id}:${thread.status}`} thread={thread} path={path}/> :
+            {thread ? <Transcript key={`${thread.id}:${thread.status}`} thread={thread} path={path}
+                onSettled={() => setUsageRevision(value => value + 1)}/> :
                 <div className={panel}><Empty icon={MessagesSquare} title="Choose a test conversation" description="Create a test to send messages and save replies."/></div>}
         </div>
+        <AiUsage key={bot.id} path={`${base}/${bot.id}/usage`} revision={usageRevision}/>
     </>;
 }
