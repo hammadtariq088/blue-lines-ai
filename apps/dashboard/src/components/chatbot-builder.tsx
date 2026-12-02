@@ -203,7 +203,7 @@ function BuilderEditor({ detail, host, organization, website, base, liveBase, li
             <Text label="Contact email" type="email" max={160} value={widget.email} onChange={v => updateWidget('email', v)}/>
         </>,
         Knowledge: <>
-            <p className="text-sm text-muted-foreground">Choose sources already assigned to this chatbot. Only indexed sources can contribute evidence to a private RAG test.</p>
+            <p className="text-sm text-muted-foreground">Select the Ready sources this chatbot should use and save the draft before opening a private test.</p>
             {sources.map(source => <Flag key={source.id} label={`${source.title} · ${source.status}`}
                 value={ai.knowledgeSourceIds.includes(source.id)} onChange={checked => updateAI('knowledgeSourceIds',
                     checked ? [...ai.knowledgeSourceIds, source.id] : ai.knowledgeSourceIds.filter(id => id !== source.id))}/>)}

@@ -61,6 +61,12 @@ begin
     mark := (public.widget_begin(one,tenant,site,bot,origin,true,anon_hash,'Hello',512,100000)->>'turn')::uuid;
     raw := public.widget_search(one,tenant,site,bot,origin,true,vector,'fixture-model',0.8);
     if jsonb_array_length(raw)<>1 or raw->0->>'title'<>'Published reference' then raise exception 'Published RAG selection failed'; end if;
+    vector := '[0,1,' || repeat('0,',1533) || '0]';
+    raw := public.widget_hybrid_search(one,tenant,site,bot,origin,true,vector,'Published reference','fixture-model',0.8);
+    if jsonb_array_length(raw)<>1 or raw->0->>'title'<>'Published reference' then raise exception 'Published keyword selection failed'; end if;
+    if public.widget_hybrid_search(one,tenant,site,bot,origin,true,vector,'Draft reference','fixture-model',0.8)<>'[]'::jsonb then
+        raise exception 'Hybrid widget search returned a private draft source';
+    end if;
     begin
         perform public.widget_finish(two,tenant,site,bot,origin,true,mark,'completed','Wrong session','{}');
         raise exception 'A second session finalized another turn';

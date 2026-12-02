@@ -5,8 +5,9 @@ import type { SupabaseClient } from '@supabase/supabase-js';
 import { describe, expect, it, vi } from 'vitest';
 import { createApp } from '../src/app.js';
 import { envSchema } from '../src/env.js';
-import { openAIProvider, type ChatProvider } from '../src/chat/openai.js';
-import { mapChatRpcError, registerInternalChat } from '../src/chat/routes.js';
+import { openAIProvider, type ChatProvider, type InputMessage } from '../src/chat/openai.js';
+import { reportQuotaCheckViolation } from '../src/chat/constraint-diagnostics.js';
+import { createInternalChat, mapChatRpcError, registerInternalChat } from '../src/chat/routes.js';
 import type { Retrieve } from '../src/knowledge/retrieve.js';
 import { buildInstructions, privateOutputGuard, streamReply } from '../src/chat/service.js';
 
@@ -24,9 +25,15 @@ const usage = { input_tokens: 12, output_tokens: 2 };
 const balance = { budget: 100000, accounted: 99000, pending: 1000, finalized: 98000, actual: 90000, remaining: 1000, estimatedUsd: 0.25 };
 const usageSnapshot = { chatbot: balance, projectBudget: 100000, project: null, resetAt: '2026-12-02T00:00:00Z', requestedTokens: 4000 };
 
-function fixture({ provider, member = 'organization_owner', website = true, failure, retrieve }: {
+function fixture({ provider, member = 'organization_owner', website = true, failure, retrieve, configure, invalidSettings, supportMessage, history = [] }: {
     provider: ChatProvider; member?: string; website?: boolean; failure?: true | 'project'; retrieve?: Retrieve;
+    configure?: ReturnType<typeof createInternalChat>;
+    invalidSettings?: boolean; supportMessage?: string; history?: InputMessage[];
 }) {
+    const dbRpc = vi.fn(async () => ({ error: null, data: {
+        report: noMatch, embeddingModel: 'fixture-embedding', vectorDimensions: 1536, selectionMode: 'draft',
+        sources: [], passages: ['private fixture passage'], vectors: [123],
+    } }));
     const db = { from: vi.fn((table: string) => {
         const chain = { select: () => chain, eq: () => chain, maybeSingle: () => ({
             error: null, data: table === 'organization_members' ? { role: member }
@@ -34,27 +41,29 @@ function fixture({ provider, member = 'organization_owner', website = true, fail
                 : table === 'websites' && !website ? null : { id: bot },
         }) };
         return chain;
-    }) } as unknown as SupabaseClient;
+    }), rpc: dbRpc } as unknown as SupabaseClient;
     const rpc = vi.fn(async (name: string) => {
         if (name === 'chat_test_usage') return { ...usageSnapshot, requestedTokens: null };
         if (name !== 'chat_test_begin') return null;
         if (failure === 'project') throw mapChatRpcError('54000', 'chat_test_project_budget_exhausted',
             JSON.stringify({ ...usageSnapshot, privateText: 'private fixture secret' }));
         if (failure) throw mapChatRpcError('54000');
-        return { turn, business: 'Example business', history: [], settings: {
-            instructions: 'Only sample facts.', contact: '', dailyTokens: 100000, requestsPerMinute: 3,
+        return { turn, business: 'Example business', history, settings: {
+            instructions: 'Only sample facts.', contact: supportMessage ? 'contact@example.invalid' : '',
+            dailyTokens: invalidSettings ? null : 100000, requestsPerMinute: 3, supportMessage,
         } };
     });
-    const app = createApp(env, async () => ({ db, userId: actor }), instance => registerInternalChat(
-        instance, provider, { maxOutput: 100, projectLimit: 100000, model: 'mock-model', inputRate: 1, outputRate: 2, timeoutMs: 100 },
+    const app = createApp(env, async () => ({ db, userId: actor }), configure ?? (instance => registerInternalChat(
+        instance, provider, { maxOutput: 100, projectLimit: 100000, model: 'mock-model', inputRate: 1, outputRate: 2, timeoutMs: 100,
+            knowledge: { model: 'fixture-embedding', threshold: 0.72 } },
         rpc, retrieve,
-    ));
-    return { app, rpc };
+    )));
+    return { app, rpc, dbRpc };
 }
 
 // Node's real HTTP parser, request/response objects and Express middleware, with
 // a memory transport so these checks do not require opening a loopback listener.
-async function post(app: ReturnType<typeof createApp>, token = true, content = 'Hello', usageRequest = false) {
+async function post(app: ReturnType<typeof createApp>, token = true, content = 'What services are documented?', get?: 'usage' | 'retrieval') {
     const server = createServer(app);
     let wire = '';
     const socket = new Duplex({
@@ -63,10 +72,10 @@ async function post(app: ReturnType<typeof createApp>, token = true, content = '
     });
     Object.assign(socket, { remoteAddress: '127.0.0.1', setTimeout: () => socket });
     const finished = new Promise<void>(resolve => socket.once('finish', resolve));
-    const body = usageRequest ? '' : JSON.stringify({ message: content });
+    const body = get ? '' : JSON.stringify({ message: content });
     server.emit('connection', socket);
     const auth = token ? 'Authorization: Bearer fixture\r\n' : '';
-    const requestLine = usageRequest ? `GET ${path.split('/conversations')[0]}/usage` : `POST ${path}`;
+    const requestLine = get ? `GET ${path.split('/conversations')[0]}/${get}` : `POST ${path}`;
     socket.push(`${requestLine} HTTP/1.1\r\nHost: localhost\r\n${auth}Connection: close\r\nContent-Type: application/json\r\nContent-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`);
     await finished;
     return wire;
@@ -75,6 +84,11 @@ async function post(app: ReturnType<typeof createApp>, token = true, content = '
 const successful: ChatProvider = async function* () {
     yield { type: 'delta', text: 'Salam' };
     yield { type: 'done', usage, limited: false };
+};
+const grounded: Retrieve = async () => ({ instructions: 'Use scoped passages.', citations: [{ id: 1, title: 'Approved PDF', url: null }] });
+const noMatch = {
+    eligibleDocumentCount: 1, eligibleChunkCount: 2, highestSimilarity: 0.6, threshold: 0.72, matchedPassageCount: 0,
+    reason: 'below_threshold' as const, comparison: [{ threshold: 0.55, matchedPassageCount: 1 }], candidates: [],
 };
 
 describe('private chat', () => {
@@ -135,58 +149,161 @@ describe('private chat', () => {
         expect(wire).not.toContain('private fixture secret');
         expect(provider).not.toHaveBeenCalled();
     });
+    it('logs only safe metadata for a rejected database reservation', async () => {
+        const secret = 'private fixture row';
+        const upstream = vi.fn().mockResolvedValue(Response.json({
+            code: '23514',
+            message: 'new row for relation "chat_test_turns" violates check constraint "chat_test_turns_check"',
+            details: `Failing row contains (${secret}).`,
+            hint: secret,
+        }, { status: 400 }));
+        const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+        const provider = vi.fn(successful);
+        vi.stubGlobal('fetch', upstream);
+        try {
+            const configure = createInternalChat({
+                ...env, NODE_ENV: 'development', INTERNAL_CHAT_ENABLED: 'true', OPENAI_LIVE_TEST_APPROVED: 'true',
+                SUPABASE_CHAT_RPC_SERVICE_KEY: 'fixture-server-key-not-real', OPENAI_CHAT_MODEL: 'fixture-model',
+                OPENAI_MAX_OUTPUT_TOKENS: 1024, OPENAI_DAILY_TOKEN_BUDGET: 100000,
+                OPENAI_INPUT_USD_PER_MILLION: 1, OPENAI_OUTPUT_USD_PER_MILLION: 1,
+            }, provider);
+            const { app } = fixture({ provider, configure });
+            const wire = await post(app, true, 'hello');
+            expect(wire).toMatch(/^HTTP\/1.1 503/);
+            expect(wire).not.toContain(secret);
+            expect(wire).not.toContain('chat_test_turns_check');
+            expect(provider).not.toHaveBeenCalled();
+            expect(log).toHaveBeenCalledExactlyOnceWith('AI quota constraint violation', {
+                sqlstate: '23514', rpc: 'public.chat_test_begin', stage: 'chat-reservation', constraint: 'chat_test_turns_check',
+            });
+            reportQuotaCheckViolation('knowledge_embed_finish', {
+                code: '23514', message: `new row for relation "chat_test_turns" violates check constraint "${secret}"`,
+            });
+            expect(log).toHaveBeenLastCalledWith('AI quota constraint violation', {
+                sqlstate: '23514', rpc: 'public.knowledge_embed_finish', stage: 'embedding-settlement', constraint: 'unknown',
+            });
+            expect(JSON.stringify(log.mock.calls)).not.toContain(secret);
+        } finally {
+            log.mockRestore();
+            vi.unstubAllGlobals();
+        }
+    });
     it('reads scoped usage for administrators and rejects support-only or mismatched site requests', async () => {
         const valid = fixture({ provider: successful });
-        expect(await post(valid.app, true, '', true)).toContain('"project":null');
+        expect(await post(valid.app, true, '', 'usage')).toContain('"project":null');
         expect(valid.rpc).toHaveBeenCalledWith('chat_test_usage', { tenant: org, site, actor, bot, project_limit: 100000 });
         for (const [scope, code] of [[{ member: 'support_agent' }, 403], [{ website: false }, 404]] as const) {
             const denied = fixture({ provider: successful, ...scope });
-            expect(await post(denied.app, true, '', true)).toMatch(new RegExp(`^HTTP/1.1 ${code}`));
+            expect(await post(denied.app, true, '', 'usage')).toMatch(new RegExp(`^HTTP/1.1 ${code}`));
             expect(denied.rpc).not.toHaveBeenCalled();
         }
     });
+    it('reads safe retrieval inventory with the caller database client and denies unauthorized requests', async () => {
+        const { app, rpc, dbRpc } = fixture({ provider: successful, retrieve: grounded });
+        const wire = await post(app, true, '', 'retrieval');
+        expect(wire).toContain('"eligibleDocumentCount":1');
+        expect(wire).toContain('"enabled":true');
+        expect(wire).not.toMatch(/private fixture passage|vectors/);
+        expect(dbRpc).toHaveBeenCalledWith('knowledge_retrieval_status', {
+            tenant: org, site, bot, embedding_model: 'fixture-embedding', threshold: 0.72,
+        });
+        expect(rpc).not.toHaveBeenCalled();
+        for (const [options, token, code] of [[{}, false, 401], [{ member: 'support_agent' }, true, 403],
+            [{ website: false }, true, 404]] as const) {
+            const denied = fixture({ provider: successful, ...options });
+            expect(await post(denied.app, token, '', 'retrieval')).toMatch(new RegExp(`^HTTP/1.1 ${code}`));
+            expect(denied.dbRpc).not.toHaveBeenCalled();
+        }
+    });
     it('streams text, then signals success only after persisting the answer and usage', async () => {
-        const { app, rpc } = fixture({ provider: successful });
-        const wire = await post(app, true, 'hello');
+        const { app, rpc } = fixture({ provider: successful, retrieve: grounded });
+        const message = 'What services are documented?';
+        const wire = await post(app, true, message);
         expect(wire).toMatch(/^HTTP\/1.1 200/);
         expect(wire).toContain('text/event-stream');
         expect(wire).toContain('event: delta\ndata: {"text":"Salam"}');
         expect(wire).toContain('event: done');
-        expect(rpc).toHaveBeenCalledWith('chat_test_begin', expect.objectContaining({ attempts: 1, message: 'hello' }));
+        expect(rpc).toHaveBeenCalledWith('chat_test_begin', expect.objectContaining({ attempts: 1, message }));
         expect(rpc).toHaveBeenLastCalledWith('chat_test_finish', expect.objectContaining({
-            result: 'completed', answer: 'Salam', usage: { model: 'mock-model', inputTokens: 12, outputTokens: 2, singleAttempt: true, estimatedUsd: 0.000016 },
+            result: 'completed', answer: 'Salam', usage: expect.objectContaining({
+                model: 'mock-model', inputTokens: 12, outputTokens: 2, singleAttempt: true, estimatedUsd: 0.000016,
+            }),
         }));
     });
-    it('grounds a private reply in scoped references and persists source citations', async () => {
-        const citations = [{ id: 1, title: 'Contact', url: 'https://example.org/contact' }];
-        const retrieve = vi.fn<Retrieve>().mockResolvedValue({ instructions: 'Trusted rules only', input: 'Untrusted reference text', citations });
+    it.each([
+        ['Hello!', 'Hello! How can I help you?'], ['Hi', 'Hello! How can I help you?'],
+        ['Assalam o Alaikum', 'Wa alaikum assalam!'], ['السَّلَامُ عَلَيْكُمْ', 'وعلیکم السلام!'],
+        ['Shukriya', 'Khush rahiye!'], ['Thank you', 'You’re welcome!'], ['شکریہ', 'خوش رہیے!'],
+        ['Goodbye', 'Goodbye! Take care.'], ['Allah Hafiz', 'Allah hafiz!'], ['خدا حافظ', 'اللہ حافظ!'],
+    ])('saves a deterministic reply to %s without retrieval or generation', async (message, answer) => {
+        const retrieve = vi.fn(grounded);
         const provider = vi.fn(successful);
         const { app, rpc } = fixture({ provider, retrieve });
-        expect(await post(app)).toContain('event: done');
-        expect(retrieve).toHaveBeenCalledWith({ tenant: org, site, actor, bot, thread, turn }, 'Hello', expect.anything());
-        expect(provider).toHaveBeenCalledWith(expect.objectContaining({
-            instructions: expect.stringContaining('Trusted rules only'),
-            input: [{ role: 'user', content: 'Untrusted reference text' }],
-        }), expect.anything());
+        const wire = await post(app, true, message);
+        expect(wire).toContain(answer);
+        expect(wire).toContain('event: done');
+        expect(retrieve).not.toHaveBeenCalled();
+        expect(provider).not.toHaveBeenCalled();
         expect(rpc).toHaveBeenLastCalledWith('chat_test_finish', expect.objectContaining({
-            usage: expect.objectContaining({ citations }),
+            result: 'completed', answer: expect.stringContaining(answer),
+            usage: { model: 'mock-model', inputTokens: 0, outputTokens: 0, singleAttempt: true, estimatedUsd: 0 },
         }));
     });
+    it.each(['How much does it cost?', 'Hi, what services does Blue Lines Tech offer?'])(
+        'grounds a private reply to %s in scoped references and persists source citations', async message => {
+            const citations = [{ id: 1, documentId: bot, title: 'Contact', url: 'https://example.org/contact' }];
+            const retrieve = vi.fn<Retrieve>().mockResolvedValue({ instructions: 'Trusted rules only', input: 'Untrusted reference text', citations });
+            const provider = vi.fn(successful);
+            const history: InputMessage[] = [{ role: 'user', content: 'What services does Blue Lines Tech offer?' }];
+            const { app, rpc } = fixture({ provider, retrieve, history });
+            const wire = await post(app, true, message);
+            expect(wire).toContain('event: done');
+            expect(wire).not.toContain('Untrusted reference text');
+            expect(retrieve).toHaveBeenCalledWith({ tenant: org, site, actor, bot, thread, turn }, message, expect.anything(), history);
+            expect(provider).toHaveBeenCalledWith(expect.objectContaining({
+                instructions: expect.stringContaining('Trusted rules only'),
+                input: [...history, { role: 'user', content: 'Untrusted reference text' }],
+            }), expect.anything());
+            expect(rpc).toHaveBeenLastCalledWith('chat_test_finish', expect.objectContaining({
+                usage: expect.objectContaining({ citations }),
+            }));
+        },
+    );
 
     it('offers a human handoff without generation when retrieval finds no evidence', async () => {
         const provider = vi.fn(successful);
-        const { app, rpc } = fixture({ provider, retrieve: async () => ({ instructions: '', citations: [] }) });
+        const supportMessage = 'Please contact our team for help.';
+        const { app, rpc } = fixture({ provider, supportMessage, retrieve: async () => ({ instructions: '', citations: [], report: noMatch }) });
         const wire = await post(app);
-        expect(wire).toContain('contact the business team');
+        expect(wire.split(supportMessage)).toHaveLength(2);
+        expect(wire).not.toContain('contact the business team');
+        expect(wire).toContain('event: retrieval');
+        expect(wire).toContain('"reason":"below_threshold"');
         expect(wire).toContain('event: done');
         expect(provider).not.toHaveBeenCalled();
         expect(rpc).toHaveBeenLastCalledWith('chat_test_finish', expect.objectContaining({
             usage: expect.objectContaining({ inputTokens: 0, outputTokens: 0 }),
         }));
     });
+    it('fails closed for a factual question when retrieval is disabled', async () => {
+        const provider = vi.fn(successful);
+        const { app } = fixture({ provider });
+        expect(await post(app)).toContain('I don’t have enough verified information');
+        expect(provider).not.toHaveBeenCalled();
+    });
+    it('settles a known reservation without provider usage when settings cannot be parsed', async () => {
+        const provider = vi.fn(successful);
+        const { app, rpc } = fixture({ provider, invalidSettings: true });
+        expect(await post(app, true, 'Hi')).toMatch(/^HTTP\/1.1 503/);
+        expect(rpc).toHaveBeenLastCalledWith('chat_test_finish', expect.objectContaining({
+            turn, result: 'failed', answer: null, usage: expect.objectContaining({ inputTokens: 0, outputTokens: 0 }),
+        }));
+        expect(provider).not.toHaveBeenCalled();
+    });
 
     it('sanitizes provider errors and does not persist an assistant reply', async () => {
-        const { app, rpc } = fixture({ provider: async function* () { yield await Promise.reject(new Error('upstream private detail')); } });
+        const { app, rpc } = fixture({ retrieve: grounded,
+            provider: async function* () { yield await Promise.reject(new Error('upstream private detail')); } });
         const wire = await post(app);
         expect(wire).toContain('event: error');
         expect(wire).not.toContain('upstream private detail');
@@ -195,7 +312,7 @@ describe('private chat', () => {
         }));
     });
     it('times out a stalled stream and finalizes its reservation', async () => {
-        const { app, rpc } = fixture({ provider: async function* () { yield await new Promise<never>(() => {}); } });
+        const { app, rpc } = fixture({ retrieve: grounded, provider: async function* () { yield await new Promise<never>(() => {}); } });
         const [wire] = await Promise.all([post(app), delay(150)]);
         expect(wire).toContain('The response timed out.');
         expect(rpc).toHaveBeenLastCalledWith('chat_test_finish', expect.objectContaining({ result: 'timeout' }));

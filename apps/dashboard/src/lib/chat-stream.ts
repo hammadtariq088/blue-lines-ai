@@ -1,8 +1,10 @@
 import { apiFetch } from './api';
 import { describeChatError } from './chat-error';
+import { retrievalReport, type RetrievalReport } from '@blue-lines/shared';
 
 export async function sendChat(
     path: string, message: string, signal: AbortSignal, onText: (text: string) => void,
+    onRetrieval?: (report: RetrievalReport) => void,
 ) {
     const response = await apiFetch(path, { method: 'POST', body: JSON.stringify({ message }), signal });
     if (!response.headers.get('content-type')?.startsWith('text/event-stream') || !response.body) {
@@ -23,6 +25,10 @@ export async function sendChat(
                 if (!line?.startsWith('data: ')) continue;
                 const payload = JSON.parse(line.slice(6));
                 if (event === 'event: delta' && typeof payload.text === 'string') onText(payload.text);
+                if (event === 'event: retrieval') {
+                    const parsed = retrievalReport.safeParse(payload);
+                    if (parsed.success) onRetrieval?.(parsed.data);
+                }
                 if (event === 'event: done') return { limited: payload.limited === true };
                 if (event === 'event: error') throw new Error(
                     describeChatError(typeof payload.message === 'string' ? payload.message : 'The reply could not be completed.',

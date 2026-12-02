@@ -20,3 +20,4 @@ export type Website = {
 export * from './chatbot-builder';
 export * from './widget-contract';
 export * from './ai-quota';
+export * from './retrieval';

@@ -1,13 +1,15 @@
-import { aiQuotaSnapshot, language, personality } from '@blue-lines/shared';
+import { aiQuotaSnapshot, DEFAULT_KNOWLEDGE_MIN_SIMILARITY, language, personality, privateChatMessage, retrievalStatus } from '@blue-lines/shared';
 import { once } from 'node:events';
 import type { Express, Response } from 'express';
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import { z } from 'zod';
 import type { Env } from '../env.js';
 import { HttpError } from '../http-error.js';
-import { noKnowledgeReply, type Retrieve } from '../knowledge/retrieve.js';
+import type { Retrieve } from '../knowledge/retrieve.js';
 import { KnowledgeDiagnostic } from '../knowledge/diagnostics.js';
 import type { ChatProvider } from './openai.js';
+import { conversationalReply, noKnowledgeReply } from './conversation.js';
+import { reportQuotaCheckViolation } from './constraint-diagnostics.js';
 import { chatQuotaError } from './quota.js';
 import { buildInstructions, estimateUsage, privateOutputGuard, privatePolicy, streamReply, unusedChatUsage } from './service.js';
 
@@ -22,7 +24,6 @@ const configuration = z.object({
     dailyTokens: z.number().int().min(1000).max(1_000_000),
     requestsPerMinute: z.number().int().min(1).max(10),
 }).strict();
-const input = z.object({ message: z.string().trim().min(1).max(2000) }).strict();
 export const reservationSchema = z.object({
     turn: uuid, business: z.string(),
     settings: configuration.omit({ name: true }).extend({
@@ -34,7 +35,8 @@ export const reservationSchema = z.object({
 
 type Scope = { tenant: string; site: string; actor: string };
 type Caller = { db: SupabaseClient; userId: string; role?: string };
-type ChatOptions = { timeoutMs?: number; maxOutput: number; projectLimit: number; model: string; inputRate: number; outputRate: number };
+type ChatOptions = { timeoutMs?: number; maxOutput: number; projectLimit: number; model: string; inputRate: number; outputRate: number;
+    knowledge?: { model: string; threshold: number } };
 type Rpc = (name: string, args: Record<string, unknown>) => Promise<unknown>;
 
 function checkDb(error: { code?: string } | null) {
@@ -99,6 +101,20 @@ export function registerInternalChat(app: Express, provider: ChatProvider, optio
         if (!summary.success) throw new HttpError(503, 'AI usage is temporarily unavailable');
         res.json({ data: summary.data });
     });
+    app.get(bots + '/:botId/retrieval', async (req, res) => {
+        const { tenant, site, bot } = await botScope(res, req.params.botId);
+        if (!options.knowledge) {
+            res.json({ data: { enabled: false, status: null } });
+            return;
+        }
+        const { data, error } = await caller(res).db.rpc('knowledge_retrieval_status', {
+            tenant, site, bot, embedding_model: options.knowledge.model, threshold: options.knowledge.threshold,
+        });
+        checkDb(error);
+        const status = retrievalStatus.safeParse(data);
+        if (!status.success) throw new HttpError(503, 'Retrieval diagnostics are temporarily unavailable');
+        res.json({ data: { enabled: Boolean(retrieve), status: status.data } });
+    });
     app.get(threads, async (req, res) => {
         const s = await botScope(res, req.params.botId);
         const { data, error } = await caller(res).db.from('conversations').select('id,status,created_at')
@@ -125,13 +141,13 @@ export function registerInternalChat(app: Express, provider: ChatProvider, optio
             .eq('id', thread).eq('organization_id', s.tenant).eq('chatbot_id', s.bot).eq('internal_user_id', s.actor).maybeSingle();
         checkDb(e);
         if (!match) throw new HttpError(404, 'Conversation not found');
-        const { data, error } = await db.from('messages').select(retrieve ? 'id,role,content,created_at,citations' : 'id,role,content,created_at')
+        const { data, error } = await db.from('messages').select('id,role,content,created_at,citations')
             .eq('organization_id', s.tenant).eq('conversation_id', thread).order('created_at').order('id').limit(80);
         checkDb(error);
         res.json({ data });
     });
     app.post(threads + '/:threadId/messages', async (req, res) => {
-        const { message } = input.parse(req.body);
+        const { message } = privateChatMessage.parse(req.body);
         const s = { ...await botScope(res, req.params.botId), thread: uuid.parse(req.params.threadId) };
         const disconnect = new AbortController();
         res.once('close', () => disconnect.abort());
@@ -139,7 +155,13 @@ export function registerInternalChat(app: Express, provider: ChatProvider, optio
             ...s, message, output_limit: options.maxOutput, project_limit: options.projectLimit, attempts: 1,
         });
         const reservation = reservationSchema.safeParse(raw);
-        if (!reservation.success) throw new HttpError(503, 'Internal chat configuration is unavailable');
+        if (!reservation.success) {
+            const known = reservationSchema.pick({ turn: true }).safeParse(raw);
+            if (known.success) await rpc('chat_test_finish', {
+                ...s, turn: known.data.turn, result: 'failed', answer: null, usage: unusedChatUsage(options.model),
+            }).catch(() => {});
+            throw new HttpError(503, 'Internal chat configuration is unavailable');
+        }
         const { turn, business, history, settings } = reservation.data;
         const deadline = AbortSignal.timeout(options.timeoutMs ?? 30_000);
         const signal = AbortSignal.any([disconnect.signal, deadline]);
@@ -163,15 +185,18 @@ export function registerInternalChat(app: Express, provider: ChatProvider, optio
             });
             res.flushHeaders();
             await event('ready', {});
-            const evidence = retrieve ? await retrieve({ ...s, turn }, message, signal) : undefined;
-            if (evidence && !evidence.citations.length) {
-                const answer = noKnowledgeReply(message, settings.contact || settings.supportMessage || '', settings.language);
+            const social = conversationalReply(message);
+            const evidence = !social && retrieve ? await retrieve({ ...s, turn }, message, signal, history) : undefined;
+            const answer = social ?? (evidence?.citations.length ? undefined : noKnowledgeReply(message, settings));
+            if (answer) {
                 await finish('completed', answer, metering);
                 saved = true;
+                if (evidence?.report) await event('retrieval', evidence.report);
                 await event('delta', { text: answer });
                 await event('done', { limited: false });
                 return;
             }
+            if (evidence?.report) await event('retrieval', evidence.report);
             const output = privateOutputGuard([privatePolicy, settings.instructions], text => event('delta', { text }));
             metering = { model: options.model };
             const result = await streamReply(provider, {
@@ -217,9 +242,15 @@ export function createInternalChat(env: Env, provider: ChatProvider, retrieve?: 
     return (app: Express) => registerInternalChat(app, provider, {
         maxOutput: env.OPENAI_MAX_OUTPUT_TOKENS!, model: env.OPENAI_CHAT_MODEL!,
         projectLimit: env.OPENAI_DAILY_TOKEN_BUDGET!, inputRate: env.OPENAI_INPUT_USD_PER_MILLION!, outputRate: env.OPENAI_OUTPUT_USD_PER_MILLION!,
+        knowledge: env.KNOWLEDGE_ENABLED === 'true' && env.OPENAI_EMBEDDING_MODEL ? {
+            model: env.OPENAI_EMBEDDING_MODEL, threshold: env.KNOWLEDGE_MIN_SIMILARITY ?? DEFAULT_KNOWLEDGE_MIN_SIMILARITY,
+        } : undefined,
     }, async (name, args) => {
         const { data, error } = await db.rpc(name, args);
-        if (error) throw mapChatRpcError(error.code, error.message, error.details);
+        if (error) {
+            reportQuotaCheckViolation(name, error);
+            throw mapChatRpcError(error.code, error.message, error.details);
+        }
         return data;
     }, retrieve);
 }

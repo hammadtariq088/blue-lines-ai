@@ -7,6 +7,7 @@ import { createOpenAIClient, createOpenAIProvider, embeddingProvider } from './c
 import { createKnowledgeStore, meteredEmbeddings } from './knowledge/store.js';
 import { registerKnowledge } from './knowledge/routes.js';
 import { createRetrieval } from './knowledge/retrieve.js';
+import { DEFAULT_KNOWLEDGE_MIN_SIMILARITY } from '@blue-lines/shared';
 
 const env = readEnv();
 const privateChat = env.INTERNAL_CHAT_ENABLED === 'true';
@@ -19,7 +20,7 @@ if (knowledge && openAI && env.KNOWLEDGE_RAG_ENABLED === 'true') {
     const meter = meteredEmbeddings(knowledge, embeddingProvider(openAI, model), {
         model, budget: env.OPENAI_DAILY_TOKEN_BUDGET!, usdPerMillion: env.OPENAI_EMBEDDING_USD_PER_MILLION!,
     });
-    retrieval = createRetrieval(knowledge, meter, model, env.KNOWLEDGE_MIN_SIMILARITY ?? 0.72);
+    retrieval = createRetrieval(knowledge, meter, model, env.KNOWLEDGE_MIN_SIMILARITY ?? DEFAULT_KNOWLEDGE_MIN_SIMILARITY);
 }
 const provider = openAI ? createOpenAIProvider(env, openAI) : undefined;
 const internal = provider ? createInternalChat(env, provider, retrieval) : undefined;

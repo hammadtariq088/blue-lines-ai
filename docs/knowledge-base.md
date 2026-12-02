@@ -32,8 +32,72 @@ npm run knowledge:ingest -w @blue-lines/backend -- --cleanup
 - The crawler identifies itself, checks robots.txt, respects declared restrictions and crawl delay, rejects no-index/no-follow/no-AI responses, and never sends credentials or cookies. It fetches at most four sitemap files and a configurable 1–12 page attempts per job. DNS, response times, response bytes, and processing time are bounded. Only HTML pages and uncompressed XML sitemaps are supported. Site owners should disallow custom restricted paths in robots.txt.
 - Uploads are limited to 2 MB of validated PDF or UTF-8 text. Extracted text is capped per document. There are at most 48 chunks per job and eight inputs per embedding request. Chunk size and overlap are configurable. Hashes deduplicate equal text within a job. Retrieval also deduplicates matching passages.
 - Both indexing and query embeddings reserve against the project and per-chatbot daily token budgets using the shared atomic lock and ledger. Indexing and query embeddings reserve for one SDK attempt. RAG context is reserved before generation and settles with its parent chat turn. The database caps embedding reservations at 12 per chatbot per rolling minute. Provider-reported usage and estimated cost are recorded separately when available.
-- Set `KNOWLEDGE_RAG_ENABLED=true` only with approved private chat. It performs exact cosine ranking on the authorized organization, website, chatbot and model before applying `KNOWLEDGE_MIN_SIMILARITY` (default 0.72). It uses up to three bounded passages. Crawled sources whose registered website URL changed are excluded until re-indexed. The database never returns direct vectors or passages to browsers.
-- Reference text is sent to the model as untrusted data, separate from instructions. Citation titles and safe HTTPS links are derived from the matched records and saved with the assistant message. They identify retrieved evidence. Live model evaluation is still needed to confirm factual grounding. If no evidence meets the threshold, the engine offers human assistance without invoking the chat model.
+- Set `KNOWLEDGE_RAG_ENABLED=true` only with approved private chat. Both ranking methods use the exact organization, website, chatbot, source selection and embedding model. Private tests use the saved draft. The development widget uses the published selection. Crawled sources whose registered website URL changed are ineligible until re-indexed.
+- The model receives up to three distinct passages as untrusted reference text and is instructed to support business claims with those passages. With zero eligible matches, the engine offers the configured handoff without invoking the chat model. Private chat saves one citation per passage and groups the displayed citations by document while keeping the original reference numbers. Historical citations use title and URL for grouping.
+
+### Hybrid ranking
+
+Each eligible chunk gets a semantic score of `1 - cosine_distance` and a PostgreSQL full-text score from `ts_rank_cd` with normalization flag 32. The English text-search configuration applies stemming and stop-word removal. Keyword matching uses only the current question or its fixed service-overview phrasing. It drops the site name and common conversational filler to reduce incidental matches.
+
+A chunk is eligible for the answer when its semantic score meets `KNOWLEDGE_MIN_SIMILARITY` or it matches at least two distinct keyword terms and at least 75% of the remaining query terms. The semantic cutoff is the configured value (default 0.72). Weighted reciprocal rank fusion orders the eligible passages:
+
+```text
+combined = 0.60 / (10 + semantic_rank) + 0.40 * keyword_coverage / (10 + keyword_rank)
+```
+
+The semantic term contributes only above or at the configured cutoff. The keyword term contributes when a candidate matches at least one keyword. Keyword rank orders by distinct terms matched, then full-text score. The database deduplicates identical passage text and breaks remaining ties by semantic score and chunk ID. Full-text vectors are computed within the scoped query from existing chunk text. Installing the migration uses the existing PDFs and embeddings in place.
+
+For recognized short or referential follow-ups, semantic search can use one previous visitor topic, capped at 320 characters, from the last six conversation records. Topic selection skips assistant text, standalone social turns and dependent follow-ups. A greeting before a factual question is trimmed for search. This reuses the normal query embedding request and quota reservation. Past turns help resolve references in the current question. The current retrieved passages supply the factual evidence.
+
+## Private retrieval diagnostics
+
+In **Chatbots**, choose the website and chatbot, save the draft, and open **AI test → Retrieval diagnostics**. **Refresh corpus** is read-only and uses zero OpenAI tokens. It checks the saved draft and shows the effective model and threshold, database vector dimensions, and per-source document, chunk and embedding counts. A Ready PDF still needs to be assigned to that chatbot on that website, selected in the saved draft, and indexed with the configured model. Legacy chatbot configurations use their assigned sources.
+
+For PDFs, compare the indexed character count and suspect chunk count with the expected amount of readable text. A suspect chunk contains a replacement character or has no letters or numbers. The character count includes chunk overlap and the extractor caps how much text it reads. To verify a suspected extraction problem, inspect an authorized local copy using the same page bounds and UTF-8 output as the worker:
+
+```bash
+pdftotext -f 1 -l 50 -enc UTF-8 "/path/to/approved.pdf" -
+```
+
+Inspect the output privately for complete sentences, the services section, and the reading order. The worker relies on the PDF text layer. A scan with no searchable text needs a searchable copy or an approved text source. Refreshing diagnostics and saving a draft selection leave the existing index intact.
+
+A scored private test shows the highest eligible cosine score, semantic cutoff, total matches, keyword-only count, and whether a previous visitor topic informed the embedding. Candidate rows show semantic, full-text and combined scores with the admission outcome. The threshold comparison reports up to three **semantic-only** matches for the same embedding at 0.55, 0.65, 0.72, 0.80, and the configured cutoff. The private dashboard displays score and source metadata. Passages and vectors stay server-side.
+
+### Evaluating retrieval relevance
+
+Use approved examples with expected source passages. Include “What services does Blue Lines Tech offer?”, a paraphrase such as “Which services can I hire Blue Lines Tech for?”, and questions absent from the PDF, such as “What’s my current order status?” Judge relevance against the authorized PDF. Counts alone measure what would pass a cutoff. A useful cutoff should retain relevant evidence for the supported questions while rejecting unrelated candidates.
+
+The rollback fixture uses labeled PDF excerpts and synthetic query vectors:
+
+| Question | Semantic cutoff | Observed fixture result |
+| --- | --- | --- |
+| What services does Blue Lines Tech offer? | 0.72 | Keyword evidence rescued the services passage at approximately 0.60 cosine. |
+| What kind of work can you take on? | 0.72 | The services passage matched semantically at approximately 0.80 cosine. |
+| Core Web Vitals? | 0.72 | Keyword evidence found the performance passage. |
+| Tell me about page speed audits | 0.55 | Fusion ranked the performance passage first over a semantic-only services match. Both passages kept their individual references. |
+| Does Blue Lines Tech offer chess lessons? | 0.35 | One incidental word failed the keyword requirement and no passage reached the semantic cutoff. |
+| How much does it cost? after a page speed audit question | 0.72 | The simulated contextual embedding retrieved the pricing guidance. The bare embedding yielded zero passages. |
+
+For offline evaluation on a disposable database, a trusted SQL administrator can call `public.knowledge_hybrid_search` with a previously obtained same-model query embedding, the current keyword question and an open test thread owned by the supplied actor. Project the `report` field to inspect scores and admission. The application keeps query embeddings transient. The fixture results describe the test PDF excerpts and vectors only.
+
+### Investigating a saved message with no reply
+
+The initial reservation transaction inserts the user message. A completed finalization inserts the assistant message. Failed, cancelled or timed-out turns can leave a user message with no assistant reply. If streaming succeeded and the transcript reload failed, reload the transcript before retrying. For an older unanswered message, a trusted SQL administrator can compare message and ledger timestamps for that private conversation. Substitute the scoped IDs using the database client's parameter binding:
+
+```sql
+select m.created_at, m.role
+from public.messages m
+where m.organization_id = $1 and m.conversation_id = $2
+order by m.created_at, m.id;
+
+select t.created_at, t.status, t.actual_tokens
+from private.chat_test_turns t
+where t.organization_id = $1 and t.conversation_id = $2
+  and t.chatbot_id = $3 and t.operation = 'chat'
+order by t.created_at, t.id;
+```
+
+Historical messages and ledger rows have no per-message foreign key. Timestamps help correlate attempts with the transcript, and the stored status usually gives the most specific recorded outcome.
 
 ## Internal API
 

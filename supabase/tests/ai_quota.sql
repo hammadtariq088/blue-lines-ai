@@ -19,6 +19,37 @@ insert into private.chat_test_turns(organization_id,chatbot_id,conversation_id,s
 values ('b7222222-2222-4222-8222-222222222222','b7444444-4444-4444-8444-444444444444',
  'b7555555-5555-4555-8555-555555555555','pending',9,date_trunc('day',now(),'UTC')-interval '1 hour');
 
+do $$
+declare
+    invalid record;
+    violated text;
+    existing_turn uuid := (select id from private.chat_test_turns where chatbot_id='b7444444-4444-4444-8444-444444444444');
+begin
+    for invalid in select * from (values
+        ('pending',   0::bigint, 10, 'chat',      null::numeric, null::uuid, 'chat_test_turns_actual_tokens_settlement_check'),
+        ('pending',   1,         10, 'embedding', null,         null,       'chat_test_turns_actual_tokens_settlement_check'),
+        ('completed', -1,        10, 'chat',      null,         null,       'chat_test_turns_actual_tokens_settlement_check'),
+        ('pending',   null,      0,  'embedding', null,         null,       'chat_test_turns_reserved_tokens_check'),
+        ('pending',   null,      -1, 'context',   null,         null,       'chat_test_turns_reserved_tokens_check'),
+        ('invalid',   null,      10, 'chat',      null,         null,       'chat_test_turns_status_check'),
+        ('pending',   null,      10, 'invalid',   null,         null,       'chat_test_turns_operation_check'),
+        ('completed', 0,         10, 'chat',      -0.01,        null,       'chat_test_turns_estimated_usd_check'),
+        ('pending',   null,      10, 'chat',      null,         existing_turn, null)
+    ) as bad(status,actual,held,operation,cost,parent,expected) loop
+        begin
+            insert into private.chat_test_turns(organization_id,chatbot_id,conversation_id,status,
+                actual_tokens,reserved_tokens,operation,estimated_usd,parent_turn_id)
+            values(gen_random_uuid(),gen_random_uuid(),gen_random_uuid(),invalid.status,
+                invalid.actual,invalid.held,invalid.operation,invalid.cost,invalid.parent);
+            raise exception 'Invalid quota ledger row was accepted';
+        exception when check_violation then
+            get stacked diagnostics violated = constraint_name;
+            if invalid.expected is not null and violated is distinct from invalid.expected then raise; end if;
+        end;
+    end loop;
+end;
+$$;
+
 set local role service_role;
 do $$
 declare
@@ -29,12 +60,13 @@ declare
     source uuid := 'a7666666-6666-4666-8666-666666666666';
     bot uuid; thread uuid; rival_thread uuid; turn uuid; unknown_turn uuid; mark uuid; job uuid;
     run uuid := gen_random_uuid(); vector text := '[1,' || repeat('0,',1534) || '0]';
-    summary jsonb; rejection text; held bigint; unknown_hold bigint;
+    summary jsonb; reservation jsonb; retrieval jsonb; rejection text; expected_hold integer; held bigint; unknown_hold bigint;
 begin
     bot := (public.chat_test_manage(tenant,site,actor,'create_bot',null,null,
         '{"name":"Quota test","dailyTokens":100000,"requestsPerMinute":10,"instructions":"","contact":""}')->>'id')::uuid;
     thread := (public.chat_test_manage(tenant,site,actor,'create_thread',bot,null,'{}')->>'id')::uuid;
     rival_thread := (public.chat_test_manage(tenant,site,actor,'create_thread',bot,null,'{}')->>'id')::uuid;
+    perform set_config('quota.test_bot',bot::text,true);
 
     -- Simulate completed PDF extraction and a provider-reported embedding charge.
     perform public.knowledge_manage(tenant,site,actor,'create',source,jsonb_build_object('bot',bot,'type','pdf','title','Support PDF'));
@@ -51,6 +83,37 @@ begin
     if (select s.status from public.knowledge_sources s where s.id=source) is distinct from 'ready' then
         raise exception 'Expected ready PDF knowledge source';
     end if;
+    retrieval := public.knowledge_search_report(tenant,site,actor,bot,thread,vector,'fixture-model',0.72);
+    if retrieval#>'{report,eligibleDocumentCount}' is distinct from '1'::jsonb
+       or retrieval#>'{report,eligibleChunkCount}' is distinct from '1'::jsonb
+       or retrieval#>'{report,highestSimilarity}' is distinct from '1'::jsonb
+       or retrieval#>'{report,matchedPassageCount}' is distinct from '1'::jsonb
+       or retrieval#>>'{passages,0,title}' is distinct from 'Support PDF'
+       or retrieval#>'{passages,0,url}' is distinct from 'null'::jsonb
+       or retrieval#>>'{passages,0,text}' is distinct from 'Call support Monday' then
+        raise exception 'Expected matching PDF passage and file citation';
+    end if;
+    -- Controlled vectors for a paraphrase of the supported question and a distractor.
+    retrieval := public.knowledge_search_report(tenant,site,actor,bot,thread,
+        '[0.78,0.6257795,' || repeat('0,',1533) || '0]','fixture-model',0.72);
+    if retrieval#>'{report,matchedPassageCount}' is distinct from '1'::jsonb
+       or retrieval#>'{report,comparison,3,matchedPassageCount}' is distinct from '0'::jsonb then
+        raise exception 'Expected paraphrase to pass 0.72 and fail 0.8';
+    end if;
+    retrieval := public.knowledge_search_report(tenant,site,actor,bot,thread,
+        '[0.6,0.8,' || repeat('0,',1533) || '0]','fixture-model',0.72);
+    if retrieval#>>'{report,reason}' is distinct from 'below_threshold'
+       or abs((retrieval#>>'{report,highestSimilarity}')::double precision-0.6)>0.00001
+       or retrieval->'passages' is distinct from '[]'::jsonb
+       or retrieval#>'{report,comparison,0,matchedPassageCount}' is distinct from '1'::jsonb
+       or retrieval#>'{report,comparison,1,matchedPassageCount}' is distinct from '0'::jsonb then
+        raise exception 'Expected distractor to fail 0.72 and pass the 0.55 comparison';
+    end if;
+    retrieval := public.knowledge_search_report(tenant,site,actor,bot,thread,null,'mismatched-model',0.72);
+    if retrieval#>>'{report,reason}' is distinct from 'embedding_model_mismatch'
+       or retrieval#>'{report,eligibleChunkCount}' is distinct from '0'::jsonb then
+        raise exception 'Expected model mismatch to prevent embedding preflight';
+    end if;
     summary := public.chat_test_usage(tenant,site,actor,bot,100000);
     if (summary#>>'{chatbot,accounted}')::bigint is distinct from 120::bigint
        or (summary#>>'{chatbot,actual}')::bigint is distinct from 120::bigint
@@ -62,11 +125,21 @@ begin
     if (summary#>>'{project,accounted}')::bigint < 129
        or (summary#>>'{project,pending}')::bigint < 9 then raise exception 'Expected pending carryover'; end if;
 
-    turn := (public.chat_test_begin(tenant,site,actor,bot,thread,'hello',1024,100000,1)->>'turn')::uuid;
+    reservation := public.chat_test_begin(tenant,site,actor,bot,thread,'hello',1024,100000,1);
+    turn := (reservation->>'turn')::uuid;
+    expected_hold := 3079 + octet_length((reservation->'settings')::text) + octet_length(reservation->>'business');
+    summary := public.chat_test_usage(tenant,site,actor,bot,100000);
+    if turn is null or reservation->'history' is distinct from '[]'::jsonb
+       or (summary#>>'{chatbot,pending}')::bigint is distinct from expected_hold::bigint then
+        raise exception 'A new chat hold must reserve exactly one attempt without any actual usage';
+    end if;
+    mark := public.knowledge_reserve(tenant,site,actor,bot,thread,null,null,37,100000,'embedding');
+    perform public.knowledge_embed_finish(mark,'{"inputTokens":1,"singleAttempt":true}');
     perform public.chat_test_reserve_context(tenant,site,actor,bot,thread,turn,400,100000);
     summary := public.chat_test_usage(tenant,site,actor,bot,100000);
     held := (summary#>>'{chatbot,pending}')::bigint;
-    if held is null or held <= 3479 or (summary#>>'{chatbot,accounted}')::bigint <> held+120 then
+    if held is distinct from (expected_hold+400)::bigint
+       or (summary#>>'{chatbot,accounted}')::bigint is distinct from held+121 then
         raise exception 'Active chat and context holds must count in full';
     end if;
     begin
@@ -81,7 +154,7 @@ begin
     perform public.chat_test_finish(tenant,site,actor,bot,thread,turn,'completed','Hello',
         '{"inputTokens":35,"outputTokens":5,"estimatedUsd":0.002,"singleAttempt":true}');
     summary := public.chat_test_usage(tenant,site,actor,bot,100000);
-    if (summary#>>'{chatbot,accounted}')::bigint is distinct from 160::bigint
+    if (summary#>>'{chatbot,accounted}')::bigint is distinct from 161::bigint
        or (summary#>>'{chatbot,pending}')::bigint is distinct from 0::bigint then
         raise exception 'Chat provider usage must settle the entire context without a second charge';
     end if;
@@ -90,6 +163,17 @@ begin
             '{"inputTokens":35,"outputTokens":5,"singleAttempt":true}');
         raise exception 'Expected duplicate finalization denial';
     exception when no_data_found then null; end;
+    turn := (public.chat_test_begin(tenant,site,actor,bot,thread,'Hi',1024,100000,1)->>'turn')::uuid;
+    perform public.chat_test_finish(tenant,site,actor,bot,thread,turn,'completed','Hello! How can I help you?',
+        '{"inputTokens":0,"outputTokens":0,"estimatedUsd":0,"singleAttempt":true}');
+    summary := public.chat_test_usage(tenant,site,actor,bot,100000);
+    if (summary#>>'{chatbot,actual}')::bigint is distinct from 161::bigint
+       or (summary#>>'{chatbot,accounted}')::bigint is distinct from 161::bigint
+       or (summary#>>'{chatbot,pending}')::bigint is distinct from 0::bigint
+       or not exists(select 1 from public.messages m where m.organization_id=tenant and m.conversation_id=thread
+           and m.role='assistant' and m.content='Hello! How can I help you?' and m.citations='[]'::jsonb) then
+        raise exception 'Deterministic greeting must save an assistant message and release the hold at zero usage';
+    end if;
     unknown_turn := (public.chat_test_begin(tenant,site,actor,bot,rival_thread,'hello',1024,100000,1)->>'turn')::uuid;
     perform public.chat_test_reserve_context(tenant,site,actor,bot,rival_thread,unknown_turn,300,100000);
     summary := public.chat_test_usage(tenant,site,actor,bot,100000);
@@ -97,8 +181,8 @@ begin
     perform public.chat_test_finish(tenant,site,actor,bot,rival_thread,unknown_turn,'timeout',null,'{"singleAttempt":true}');
     summary := public.chat_test_usage(tenant,site,actor,bot,100000);
     if unknown_hold is null or unknown_hold <= 300
-       or (summary#>>'{chatbot,finalized}')::bigint is distinct from 160+unknown_hold
-       or (summary#>>'{chatbot,actual}')::bigint is distinct from 160::bigint then
+       or (summary#>>'{chatbot,finalized}')::bigint is distinct from 161+unknown_hold
+       or (summary#>>'{chatbot,actual}')::bigint is distinct from 161::bigint then
         raise exception 'Unknown chat and context usage must retain their estimate';
     end if;
     begin
@@ -109,10 +193,35 @@ end;
 $$;
 
 set local role authenticated;
-do $$ begin
+select set_config('request.jwt.claim.sub','a7111111-1111-4111-8111-111111111111',true);
+do $$
+declare
+    tenant uuid := 'a7222222-2222-4222-8222-222222222222';
+    site uuid := 'a7333333-3333-4333-8333-333333333333';
+    bot uuid := current_setting('quota.test_bot')::uuid;
+    inventory jsonb;
+begin
     begin
         perform public.chat_test_usage(null,null,null,null,100000);
         raise exception 'Expected direct browser RPC denial';
+    exception when insufficient_privilege then null; end;
+    inventory := public.knowledge_retrieval_status(tenant,site,bot,'fixture-model',0.72);
+    if inventory->>'selectionMode' is distinct from 'legacy' or inventory ? 'passages'
+       or inventory#>>'{sources,0,type}' is distinct from 'pdf'
+       or inventory#>'{sources,0,embeddingCount}' is distinct from '1'::jsonb
+       or inventory#>'{sources,0,suspectTextChunkCount}' is distinct from '0'::jsonb
+       or inventory->'vectorDimensions' is distinct from '1536'::jsonb
+       or inventory::text like '%Call support Monday%' then
+        raise exception 'PDF inventory must show index health without exposing a passage';
+    end if;
+    if has_function_privilege('authenticated','public.knowledge_search_report(uuid,uuid,uuid,uuid,uuid,text,text,double precision)','EXECUTE')
+       or has_function_privilege('anon','public.knowledge_retrieval_status(uuid,uuid,uuid,text,double precision)','EXECUTE') then
+        raise exception 'Unexpected retrieval RPC grants';
+    end if;
+    perform set_config('request.jwt.claim.sub','b7111111-1111-4111-8111-111111111111',true);
+    begin
+        perform public.knowledge_retrieval_status(tenant,site,bot,'fixture-model',0.72);
+        raise exception 'Expected cross-tenant inventory denial';
     exception when insufficient_privilege then null; end;
 end $$;
 rollback;

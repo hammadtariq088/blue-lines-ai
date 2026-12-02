@@ -118,6 +118,23 @@ rollback;
 
 The reported usage columns are for comparison. The admission charge already includes settled usage. RAG can need additional capacity after the base chat reservation has been accepted.
 
+## Reservation constraint error
+
+SQLSTATE `23514` from `public.chat_test_begin` with constraint `chat_test_turns_check` points to the settlement check added by migration `202612010003`. That check used `actual_tokens >= 0 AND status <> 'pending'`. A new reservation correctly has a positive `reserved_tokens`, `status = 'pending'`, and `actual_tokens IS NULL`. PostgreSQL evaluates the old check as false for that row. This also affects other paths that create pending holds.
+
+Migration `202612010004_allow_unsettled_ai_quota_holds.sql` replaces the check with one that permits absent usage and requires recorded usage to be nonnegative and terminal. The original positive reservation, status, operation, cost, and context parent checks still apply. The server logs the SQLSTATE, RPC, safe stage, and recognized constraint name. Database row details stay out of the log and API response.
+
+Use this read-only catalog query to verify the replacement. Expect `chat_test_turns_actual_tokens_settlement_check` in place of `chat_test_turns_check`. The context parent check has its own name and remains present.
+
+```sql
+select conname, pg_get_constraintdef(oid) as definition
+from pg_constraint
+where conrelid = 'private.chat_test_turns'::regclass and contype = 'c'
+order by conname;
+```
+
 ## Verify and retry in development
 
-Apply the incremental migration to a disposable local stack with `supabase migration up --local`. Set `TEST_DATABASE_URL` privately and run `npm run test:db`. The PostgreSQL fixtures use synthetic embedding usage and roll back. Deploy the matching backend and dashboard against the designated development project only after verification. Confirm the saved caps, pending holds, and available tokens before an approved live test. For a daily budget denial, wait for the UTC reset and verify any pending holds. For a rate denial, wait for the reported time. For a full conversation, start a new test. A begin-stage quota denial creates no message or reservation, so a single manual resend is safe after capacity returns. The original Ready knowledge source can be reused.
+Apply migrations through `202612010004` to a disposable local stack with `supabase migration up --local`. Set `TEST_DATABASE_URL` privately and run `npm run test:db`. The PostgreSQL fixtures use synthetic embedding usage and roll back. Deploy the matching migration and backend against the designated development project only after verification. A begin-stage constraint failure rolls back the message and reservation. After the catalog and quota checks pass, resend the message once in the existing test conversation. The original Ready knowledge source can be reused.
+
+For a daily budget denial, wait for the UTC reset and verify any pending holds. For a rate denial, wait for the reported time. For a full conversation, start a new test.

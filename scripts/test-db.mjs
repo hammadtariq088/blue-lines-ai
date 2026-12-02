@@ -8,7 +8,7 @@ if (!connectionString) {
     process.exit(1);
 }
 
-const files = ['tenant_isolation.sql', 'private_chat.sql', 'private_knowledge.sql', 'ai_quota.sql',
+const files = ['tenant_isolation.sql', 'private_chat.sql', 'private_knowledge.sql', 'hybrid_retrieval.sql', 'ai_quota.sql',
     'chatbot_builder.sql', 'widget_development.sql'];
 const client = new pg.Client({ connectionString });
 
@@ -27,6 +27,27 @@ async function checkQuotaLock() {
             await assert.rejects(contender.query(call), { code: '55P03' });
             await contender.query('rollback');
         }
+
+        // Give the contender a valid private chat scope. The fixture is visible
+        // to that transaction only and the lock holder does not access it.
+        await contender.query(`
+            begin;
+            insert into auth.users(id,email)
+            values ('a8111111-1111-4111-8111-111111111111','chat-lock@example.invalid');
+            insert into public.organizations(id,name)
+            values ('a8222222-2222-4222-8222-222222222222','Chat lock fixture');
+            insert into public.organization_members(organization_id,user_id,role)
+            values ('a8222222-2222-4222-8222-222222222222','a8111111-1111-4111-8111-111111111111','organization_owner');
+            insert into public.websites(id,organization_id,name,url)
+            values ('a8333333-3333-4333-8333-333333333333','a8222222-2222-4222-8222-222222222222','Chat lock site','https://chat-lock.example');
+            set local role service_role;
+            set local lock_timeout = '200ms';
+        `);
+        await assert.rejects(contender.query(`
+            select public.chat_test_begin('a8222222-2222-4222-8222-222222222222','a8333333-3333-4333-8333-333333333333',
+                'a8111111-1111-4111-8111-111111111111',gen_random_uuid(),gen_random_uuid(),'hello',1024,100000,1)
+        `), { code: '55P03' });
+        await contender.query('rollback');
     } finally {
         await client.query('rollback');
         await contender.end();

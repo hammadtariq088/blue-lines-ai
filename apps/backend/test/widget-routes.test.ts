@@ -99,14 +99,18 @@ describe('development widget security boundary', () => {
     it('streams a mock reply through reservation and finalization without private instructions', async () => {
         const { app, rpc } = fixture();
         const auth = { ...header, Authorization: 'Bearer ' + tokens.issue(scope) };
-        const result = await request(app, 'POST', '/widget/v1/messages', auth, { message: 'hello' });
+        const result = await request(app, 'POST', '/widget/v1/messages', auth, { message: 'What services do you offer?' });
         expect(result).toMatch(/^HTTP\/1.1 200/);
         expect(result).toContain('event: delta');
         expect(result).toContain('event: done');
         expect(result).not.toContain('Protected instructions');
+        expect(result).not.toContain('event: retrieval');
         expect(rpc).toHaveBeenLastCalledWith('widget_finish', expect.objectContaining({
             turn, sid: scope.session, result: 'completed', usage: expect.objectContaining({ inputTokens: 0, outputTokens: 0 }),
         }));
+        const greeting = await request(app, 'POST', '/widget/v1/messages', auth, { message: 'Assalam o Alaikum' });
+        expect(greeting).toContain('Wa alaikum assalam!');
+        expect(greeting).not.toContain('event: retrieval');
         rpc.mockRejectedValueOnce(new HttpError(429, 'Chat limit reached'));
         expect(await request(app, 'POST', '/widget/v1/messages', auth, { message: 'hello' })).toMatch(/^HTTP\/1.1 429/);
     });

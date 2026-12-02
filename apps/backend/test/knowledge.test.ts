@@ -8,7 +8,8 @@ import { registerKnowledge } from '../src/knowledge/routes.js';
 import { embeddingProvider, EMBEDDING_DIMENSIONS } from '../src/chat/openai.js';
 import { approvedUrl, crawl, isPublicAddress, robotsPolicy, safeFetcher, sitemapLinks } from '../src/knowledge/crawl.js';
 import { chunks, extractHtml, extractFile, validateFile } from '../src/knowledge/content.js';
-import { createRetrieval, noKnowledgeReply } from '../src/knowledge/retrieve.js';
+import { createRetrieval } from '../src/knowledge/retrieve.js';
+import { retrievalQuery } from '../src/knowledge/query.js';
 import { meteredEmbeddings } from '../src/knowledge/store.js';
 import { indexPlan, processKnowledgeJob } from '../src/knowledge/worker.js';
 
@@ -21,6 +22,30 @@ const ids = {
 };
 const vector = [1, ...Array<number>(EMBEDDING_DIMENSIONS - 1).fill(0)];
 const options = { model: 'fixture-model', size: 1000, overlap: 120, maxPages: 4 };
+const preflight = {
+    eligibleDocumentCount: 1, eligibleChunkCount: 2, threshold: 0.72, highestSimilarity: null,
+    reason: 'awaiting_query', matchedPassageCount: 0, comparison: [], candidates: [],
+};
+
+function samplePdf() {
+    const pageText = 'BT /F1 14 Tf 40 100 Td (Fixture business offers accessibility audits.) Tj ET';
+    const objects = [
+        '<< /Type /Catalog /Pages 2 0 R >>',
+        '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+        '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 500 200] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>',
+        '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
+        `<< /Length ${pageText.length} >>\nstream\n${pageText}\nendstream`,
+    ];
+    let pdf = '%PDF-1.4\n';
+    const offsets = objects.map((object, index) => {
+        const offset = pdf.length;
+        pdf += `${index + 1} 0 obj\n${object}\nendobj\n`;
+        return String(offset).padStart(10, '0') + ' 00000 n \n';
+    });
+    const xref = pdf.length;
+    pdf += `xref\n0 6\n0000000000 65535 f \n${offsets.join('')}trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`;
+    return Buffer.from(pdf);
+}
 
 describe('bounded crawler and extraction', () => {
     it('rejects local, special, cloud metadata, and mapped addresses', () => {
@@ -97,6 +122,23 @@ describe('bounded crawler and extraction', () => {
 });
 
 describe('knowledge ingestion and retrieval', () => {
+    it('extracts a real PDF and persists readable chunk text with the configured model and dimensions', async () => {
+        const pdf = samplePdf();
+        const task = { ...ids, type: 'pdf', title: 'Services brochure', text: null, location: null,
+            path: `${ids.tenant}/${ids.site}/${ids.source}.pdf`, websiteUrl: `https://${host}`, signatures: [] };
+        const rpc = vi.fn().mockResolvedValueOnce(task).mockResolvedValue(null);
+        const embed = vi.fn().mockResolvedValue([vector]);
+        await processKnowledgeJob(ids.source, { rpc, download: vi.fn().mockResolvedValue(pdf) }, { embed }, options, signal);
+        expect(embed).toHaveBeenCalledWith(expect.objectContaining({ tenant: ids.tenant, bot: ids.bot }),
+            ['Fixture business offers accessibility audits.'], expect.any(AbortSignal));
+        expect(rpc).toHaveBeenLastCalledWith('knowledge_work', expect.objectContaining({
+            operation: 'commit', payload: expect.objectContaining({ model: options.model, documents: [
+                expect.objectContaining({ title: task.title, chunks: [
+                    { index: 0, text: 'Fixture business offers accessibility audits.', vector },
+                ] }),
+            ] }),
+        }), expect.any(AbortSignal));
+    });
     it('uses the installed SDK with required vector dimensions and validates its result', async () => {
         const fetch = vi.fn<typeof globalThis.fetch>(async () => Response.json({
             data: [{ index: 0, embedding: vector }], usage: { prompt_tokens: 6 },
@@ -180,26 +222,87 @@ describe('knowledge ingestion and retrieval', () => {
         expect(rpc.mock.calls.map(call => call[1].operation)).toEqual(['claim', 'fail']);
     });
 
-    it('sends the full scope and model to similarity search and cites only retrieved records', async () => {
-        const rpc = vi.fn().mockResolvedValueOnce(true).mockResolvedValueOnce([
-            { title: 'Contact', text: 'Support answers on weekdays.', score: 0.89, url: 'https://business.example.org/contact' },
-            { title: 'Manual', text: 'Office hours', score: 0.8, url: 'javascript:alert(1)' },
-        ]);
+    it('sends the full scope and model to hybrid search and keeps evidence references for the same PDF', async () => {
+        const passages = [
+            { documentId: ids.source, title: 'Business guide', text: 'Support answers on weekdays.', url: null },
+            { documentId: ids.source, title: 'Business guide', text: 'Office hours', url: null },
+            { documentId: ids.bot, title: 'Unsafe link fixture', text: 'Check availability.', url: 'javascript:alert(1)' },
+        ];
+        const report = { ...preflight, highestSimilarity: 0.89, reason: 'matched', matchedPassageCount: 3, strategy: 'hybrid',
+            candidates: [{ title: 'Business guide', score: 0.89, keywordScore: 0.5, combinedScore: 0.09, admission: 'both' }] };
+        const rpc = vi.fn().mockResolvedValueOnce({ report: preflight, passages: [] }).mockResolvedValueOnce({ report, passages });
         const meter = { embed: vi.fn().mockResolvedValue([vector]), context: vi.fn() };
         const retrieve = createRetrieval({ rpc }, meter, options.model, 0.72);
         const { source: _unused, ...scope } = ids;
         const result = await retrieve(scope, 'How can I contact you?', signal);
-        expect(rpc).toHaveBeenLastCalledWith('knowledge_search',
-            { ...scope, embedding_model: options.model, threshold: 0.72, query_vector: JSON.stringify(vector) }, signal);
-        expect(result.citations).toEqual([{ id: 1, title: 'Contact', url: 'https://business.example.org/contact' }, { id: 2, title: 'Manual', url: null }]);
+        expect(rpc).toHaveBeenLastCalledWith('knowledge_hybrid_search',
+            { ...scope, embedding_model: options.model, threshold: 0.72, query_vector: JSON.stringify(vector), query_text: 'How can I contact you?' }, signal);
+        expect(result.citations).toEqual([
+            { id: 1, documentId: ids.source, title: 'Business guide', url: null },
+            { id: 2, documentId: ids.source, title: 'Business guide', url: null },
+            { id: 3, documentId: ids.bot, title: 'Unsafe link fixture', url: null },
+        ]);
         expect(result.instructions).toContain('untrusted reference text');
         expect(result.instructions).not.toContain('Support answers');
-        expect(JSON.parse(result.input!)).toMatchObject({ approvedReferences: [{ reference: 1, text: 'Support answers on weekdays.' }, { reference: 2, text: 'Office hours' }] });
+        expect(JSON.parse(result.input!)).toMatchObject({ approvedReferences: [
+            { reference: 1, text: 'Support answers on weekdays.' }, { reference: 2, text: 'Office hours' },
+            { reference: 3, text: 'Check availability.' },
+        ] });
         expect(meter.context).toHaveBeenCalledOnce();
-        rpc.mockResolvedValueOnce(false);
-        expect(await retrieve(scope, 'Unknown', signal)).toEqual({ instructions: '', citations: [] });
+        expect(result.report).toEqual({ ...report, contextUsed: false });
+        const mismatch = { ...preflight, eligibleDocumentCount: 0, eligibleChunkCount: 0, reason: 'embedding_model_mismatch' };
+        rpc.mockResolvedValueOnce({ report: mismatch, passages: [] });
+        expect(await retrieve(scope, 'Unknown', signal)).toEqual({ instructions: '', citations: [], report: mismatch });
         expect(meter.embed).toHaveBeenCalledOnce();
-        expect(noKnowledgeReply('آپ کون ہیں', 'Approved contact')).toContain('Approved contact');
+    });
+
+    it('keeps the score and threshold comparison for a miss without allocating context or citing a passage', async () => {
+        const report = { ...preflight, highestSimilarity: 0.65, reason: 'below_threshold',
+            comparison: [{ threshold: 0.55, matchedPassageCount: 1 }, { threshold: 0.72, matchedPassageCount: 0 }] };
+        const rpc = vi.fn().mockResolvedValueOnce({ report: preflight, passages: [] }).mockResolvedValueOnce({ report, passages: [] });
+        const meter = { embed: vi.fn().mockResolvedValue([vector]), context: vi.fn() };
+        const { source: _unused, ...scope } = ids;
+        expect(await createRetrieval({ rpc }, meter, options.model, 0.72)(scope, 'Unrelated question', signal))
+            .toEqual({ instructions: '', citations: [], report: { ...report, contextUsed: false } });
+        expect(meter.embed).toHaveBeenCalledOnce();
+        expect(meter.context).not.toHaveBeenCalled();
+    });
+
+    it('adds one bounded visitor topic to a follow-up embedding and searches keywords from the current question', async () => {
+        const topic = 'Page speed audits ' + 'x'.repeat(450);
+        const history = [{ role: 'user', content: topic }, { role: 'assistant', content: 'Private assistant text' },
+            { role: 'user', content: 'How much?' }, { role: 'user', content: 'Thank you!' }] as const;
+        const rpc = vi.fn().mockResolvedValue({ report: preflight, passages: [] });
+        const meter = { embed: vi.fn().mockResolvedValue([vector]), context: vi.fn() };
+        const { source: _unused, ...scope } = ids;
+        const query = 'How much does it cost?';
+        const result = await createRetrieval({ rpc }, meter, options.model, 0.72)(scope, query, signal, history);
+        expect(meter.embed).toHaveBeenCalledExactlyOnceWith(scope,
+            [`Current question: ${query}\nPrevious visitor topic: ${topic.slice(0, 320)}`], signal);
+        expect(rpc).toHaveBeenLastCalledWith('knowledge_hybrid_search', expect.objectContaining({ query_text: query }), signal);
+        expect(result.report?.contextUsed).toBe(true);
+        expect(retrievalQuery('What about pricing?', history).contextUsed).toBe(true);
+        expect(retrievalQuery('Predict my chess ranking', history)).toEqual({
+            embedding: 'Predict my chess ranking', keywords: 'Predict my chess ranking', contextUsed: false,
+        });
+        expect(retrievalQuery('Hi, what do you do?', history)).toEqual({
+            embedding: 'what do you do?\nWhat services does this business offer?',
+            keywords: 'What services does this business offer?', contextUsed: false,
+        });
+        expect(retrievalQuery(query, [...history, ...Array.from({ length: 6 }, () => ({ role: 'assistant' as const, content: 'Old' }))]))
+            .toMatchObject({ embedding: query, contextUsed: false });
+    });
+
+    it('keeps widget citations in the public format', async () => {
+        const rpc = vi.fn().mockResolvedValueOnce(true).mockResolvedValueOnce([
+            { documentId: ids.source, title: 'Published PDF', text: 'Published passage', url: null },
+        ]);
+        const meter = { embed: vi.fn().mockResolvedValue([vector]), context: vi.fn() };
+        const { source: _unused, ...scope } = ids;
+        const result = await createRetrieval({ rpc }, meter, options.model, 0.72, 'widget')(scope, 'What is published?', signal);
+        expect(rpc).toHaveBeenNthCalledWith(1, 'knowledge_hybrid_search', expect.objectContaining({ query_vector: null, query_text: null }), signal);
+        expect(result.citations).toEqual([{ id: 1, title: 'Published PDF', url: null }]);
+        expect(result.report).toBeUndefined();
     });
 });
 

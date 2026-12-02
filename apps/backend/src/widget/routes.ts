@@ -6,13 +6,15 @@ import cors from 'cors';
 import { rateLimit } from 'express-rate-limit';
 import { createClient } from '@supabase/supabase-js';
 import { z } from 'zod';
-import { widgetSettings, WIDGET_ASSET_PATH } from '@blue-lines/shared';
+import { DEFAULT_KNOWLEDGE_MIN_SIMILARITY, privateChatMessage, widgetSettings, WIDGET_ASSET_PATH } from '@blue-lines/shared';
 import type { Env } from '../env.js';
 import { HttpError } from '../http-error.js';
+import { reportQuotaCheckViolation } from '../chat/constraint-diagnostics.js';
 import { reservationSchema } from '../chat/routes.js';
 import type { ChatProvider, EmbedProvider } from '../chat/openai.js';
+import { conversationalReply, noKnowledgeReply } from '../chat/conversation.js';
 import { buildInstructions, estimateUsage, privateOutputGuard, privatePolicy, streamReply, unusedChatUsage } from '../chat/service.js';
-import { createRetrieval, noKnowledgeReply, type Retrieve } from '../knowledge/retrieve.js';
+import { createRetrieval, type Retrieve } from '../knowledge/retrieve.js';
 import { meteredEmbeddings } from '../knowledge/store.js';
 import { visitorTokens, type VisitorScope } from './tokens.js';
 import { widgetOrigin } from './config.js';
@@ -110,7 +112,7 @@ export function registerWidget(app: Express, options: Options, rpc: Rpc) {
         res.status(204).end();
     });
     app.post(root + '/messages', async (req, res) => {
-        const { message } = z.object({ message: z.string().trim().min(1).max(2000) }).strict().parse(req.body);
+        const { message } = privateChatMessage.parse(req.body);
         const scope = visitor(res);
         const args = scopeArgs(scope);
         const disconnect = new AbortController();
@@ -135,11 +137,13 @@ export function registerWidget(app: Express, options: Options, rpc: Rpc) {
             res.set({ 'Content-Type': 'text/event-stream; charset=utf-8', 'X-Accel-Buffering': 'no', 'Cache-Control': 'no-store, no-transform' });
             res.flushHeaders();
             await send('ready', {});
-            const evidence = options.retrieve ? await options.retrieve(scope, turn)(
-                { tenant: scope.tenant, site: scope.site, bot: scope.bot, actor: scope.session, thread: scope.session, turn }, message, signal,
+            const social = conversationalReply(message);
+            const evidence = !social && options.retrieve ? await options.retrieve(scope, turn)(
+                { tenant: scope.tenant, site: scope.site, bot: scope.bot, actor: scope.session, thread: scope.session, turn }, message, signal, prior,
             ) : undefined;
-            if (evidence && !evidence.citations.length) {
-                const answer = noKnowledgeReply(message, settings.contact || settings.supportMessage || '', settings.language);
+            const answer = social ?? ((evidence || options.provider) && !evidence?.citations.length
+                ? noKnowledgeReply(message, settings) : undefined);
+            if (answer) {
                 await finish('completed', answer, metering);
                 saved = true;
                 await send('delta', { text: answer });
@@ -183,6 +187,7 @@ export function createDevelopmentWidget(env: Env, provider?: ChatProvider, embed
         const query = db.rpc(name, args);
         const { data, error } = await (signal ? query.abortSignal(signal) : query);
         if (error) {
+            reportQuotaCheckViolation(name, error);
             if (error.code === '54000') throw new HttpError(429, 'Chat limit reached');
             if (error.code === '55P03') throw new HttpError(409, 'A reply is already running');
             if (error.code === 'P0002') throw new HttpError(404, 'Widget or session unavailable');
@@ -200,8 +205,8 @@ export function createDevelopmentWidget(env: Env, provider?: ChatProvider, embed
             const model = env.OPENAI_EMBEDDING_MODEL!;
             const args = scopeArgs(scope);
             const scoped: Rpc = (name, p = {}, signal) => {
-                if (name === 'knowledge_search') return rpc('widget_search',
-                    { ...args, query_vector: p.query_vector, embedding_model: p.embedding_model, threshold: p.threshold }, signal);
+                if (name === 'knowledge_hybrid_search') return rpc('widget_hybrid_search',
+                    { ...args, query_vector: p.query_vector, query_text: p.query_text, embedding_model: p.embedding_model, threshold: p.threshold }, signal);
                 if (name === 'knowledge_reserve') return rpc('widget_reserve',
                     { ...args, turn, amount: p.amount, project_limit: p.project_limit, mode: p.mode }, signal);
                 if (name === 'chat_test_reserve_context') return rpc('widget_reserve',
@@ -211,7 +216,7 @@ export function createDevelopmentWidget(env: Env, provider?: ChatProvider, embed
             };
             const store = { rpc: scoped };
             const meter = meteredEmbeddings(store, embed, { model, budget: projectLimit, usdPerMillion: env.OPENAI_EMBEDDING_USD_PER_MILLION! });
-            return createRetrieval(store, meter, model, env.KNOWLEDGE_MIN_SIMILARITY ?? 0.72);
+            return createRetrieval(store, meter, model, env.KNOWLEDGE_MIN_SIMILARITY ?? DEFAULT_KNOWLEDGE_MIN_SIMILARITY, 'widget');
         } : undefined,
     }, rpc);
 }

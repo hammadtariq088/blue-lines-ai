@@ -2,52 +2,66 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { MessagesSquare, Plus } from 'lucide-react';
+import type { RetrievalReport, SourceCitation } from '@blue-lines/shared';
 import { api } from '@/lib/api';
 import { sendChat } from '@/lib/chat-stream';
 import { Button } from './ui/button';
 import { AiUsage } from './ai-usage';
+import { ChatAnswer, ChatSources } from './chat-answer';
 import { Empty, LoadError, Skeleton, panel } from './dashboard-ui';
+import { RetrievalDiagnostics } from './retrieval-diagnostics';
 
 type BotRow = { id: string; name: string; status: string };
 type Thread = { id: string; status: 'open' | 'closed'; created_at: string };
-type Message = { id: string; role: 'user' | 'assistant'; content: string; citations?: { id: number; title: string; url: string | null }[] };
+type Message = { id: string; role: 'user' | 'assistant'; content: string; citations?: SourceCitation[] };
 const errorText = (error: unknown) => error instanceof Error ? error.message : 'Chat testing is unavailable.';
 
-function MessageBubble({ role, text, citations }: { role: Message['role']; text: string; citations?: Message['citations'] }) {
+function MessageBubble({ role, text, citations, missingReply }: {
+    role: Message['role']; text: string; citations?: Message['citations']; missingReply?: boolean;
+}) {
     return <article className={`rounded-xl p-3 ${role === 'user' ? 'bg-primary/10' : 'bg-muted'}`}>
         <p className="mb-1 text-xs font-semibold text-muted-foreground">{role === 'user' ? 'You' : 'Assistant'}</p>
-        <p dir="auto" className="whitespace-pre-wrap break-words text-sm">{text}</p>
-        {!!citations?.length && <ul aria-label="Retrieved sources" className="mt-2 space-y-1 text-xs">
-            {citations.map(source => <li key={source.id}>[{source.id}] {source.url?.startsWith('https://')
-                ? <a href={source.url} target="_blank" rel="noopener noreferrer" className="text-primary underline">{source.title}</a>
-                : source.title}</li>)}
-        </ul>}
+        {role === 'assistant' ? <ChatAnswer text={text}/> : <p dir="auto" className="whitespace-pre-wrap break-words text-sm">{text}</p>}
+        {missingReply && <p className="mt-2 text-xs text-muted-foreground">No saved assistant reply yet.</p>}
+        {!!citations?.length && <ChatSources citations={citations}/>}
     </article>;
 }
 
-function Transcript({ path, thread, onSettled }: { path: string; thread: Thread; onSettled: () => void }) {
+function Transcript({ path, thread, onSettled, onRetrieval }: {
+    path: string; thread: Thread; onSettled: () => void; onRetrieval: (report?: RetrievalReport) => void;
+}) {
     const [rows, setRows] = useState<Message[]>();
     const [partial, setPartial] = useState('');
     const [pendingMessage, setPendingMessage] = useState('');
     const [input, setInput] = useState('');
     const [busy, setBusy] = useState(false);
     const [error, setError] = useState('');
+    const [reloadError, setReloadError] = useState('');
     const [notice, setNotice] = useState('');
     const stream = useRef<AbortController | null>(null);
+    const messages = useRef<HTMLDivElement | null>(null);
     const messagesPath = `${path}/${thread.id}/messages`;
 
     const load = useCallback(async (signal?: AbortSignal) => {
         const result = await api<Message[]>(messagesPath, { signal });
-        if (!signal?.aborted) setRows(result);
+        if (!signal?.aborted) {
+            setRows(result);
+            setPendingMessage('');
+            setPartial('');
+            setReloadError('');
+        }
     }, [messagesPath]);
     useEffect(() => {
         const controller = new AbortController();
-        void load(controller.signal).catch(error => { if (!controller.signal.aborted) setError(errorText(error)); });
+        void load(controller.signal).catch(error => { if (!controller.signal.aborted) setReloadError(errorText(error)); });
         return () => {
             controller.abort();
             stream.current?.abort();
         };
     }, [load]);
+    useEffect(() => {
+        if (messages.current) messages.current.scrollTop = messages.current.scrollHeight;
+    }, [rows, pendingMessage, partial]);
 
     async function submit(event: React.FormEvent<HTMLFormElement>) {
         event.preventDefault();
@@ -58,21 +72,21 @@ function Transcript({ path, thread, onSettled }: { path: string; thread: Thread;
         setBusy(true);
         setError('');
         setNotice('');
+        onRetrieval();
         setPartial('');
         setPendingMessage(message);
         setInput('');
         try {
-            const result = await sendChat(messagesPath, message, controller.signal, delta => setPartial(text => text + delta));
+            const result = await sendChat(messagesPath, message, controller.signal, delta => setPartial(text => text + delta), onRetrieval);
             if (result.limited) setNotice('The reply reached the output limit.');
         } catch (error) {
+            setPartial('');
             if (controller.signal.aborted) setNotice('Response stopped.');
             else setError(errorText(error));
         } finally {
             try { await load(); }
-            catch (error) { setError(errorText(error)); }
+            catch (error) { setReloadError(errorText(error)); }
             setBusy(false);
-            setPendingMessage('');
-            setPartial('');
             stream.current = null;
             onSettled();
         }
@@ -81,14 +95,16 @@ function Transcript({ path, thread, onSettled }: { path: string; thread: Thread;
     return <section className={`${panel} min-w-0 p-5`}>
         <h2 className="font-semibold">Test transcript</h2>
         <p className="mt-1 text-sm text-muted-foreground">Private to your account in this organization.</p>
-        <div className="my-4 max-h-[420px] space-y-3 overflow-y-auto" aria-label="Messages">
-            {!rows && !error && <Skeleton label="Loading messages"/>}
-            {rows?.map(row => <MessageBubble key={row.id} role={row.role} text={row.content} citations={row.citations}/>)}
+        <div ref={messages} className="my-4 max-h-[420px] space-y-3 overflow-y-auto" aria-label="Messages">
+            {!rows && !reloadError && <Skeleton label="Loading messages"/>}
+            {rows?.map((row, index) => <MessageBubble key={row.id} role={row.role} text={row.content} citations={row.citations}
+                missingReply={row.role === 'user' && (rows[index + 1]?.role === 'user' || (index === rows.length - 1 && !busy && !reloadError))}/>)}
             {pendingMessage && <MessageBubble role="user" text={pendingMessage}/>}
             {partial && <MessageBubble role="assistant" text={partial}/>}
             {rows?.length === 0 && !pendingMessage && <p className="py-4 text-sm text-muted-foreground">Send a message in English, Urdu, or Roman Urdu.</p>}
         </div>
-        {error && <LoadError message={error} retry={rows === undefined ? () => { setError(''); void load().catch(error => setError(errorText(error))); } : undefined}/>}
+        {error && <LoadError message={error}/>}
+        {reloadError && <LoadError message={reloadError} retry={() => void load().catch(error => setReloadError(errorText(error)))}/>}
         {notice && <p role="status" className="my-2 text-sm text-muted-foreground">{notice}</p>}
         {busy && <p role="status" className="my-2 text-sm text-muted-foreground">Generating a reply…</p>}
         {thread.status === 'open' && <form className="mt-4 space-y-3" onSubmit={submit}>
@@ -97,7 +113,7 @@ function Transcript({ path, thread, onSettled }: { path: string; thread: Thread;
                     className="mt-2 min-h-24 w-full rounded-lg border border-border bg-background p-3 text-base"/>
             </label>
             <div className="flex flex-wrap gap-2">
-                <Button disabled={busy || !input.trim() || rows === undefined}>Send message</Button>
+                <Button disabled={busy || !input.trim() || rows === undefined || Boolean(reloadError)}>Send message</Button>
                 {busy && <Button type="button" variant="outline" onClick={() => stream.current?.abort()}>Stop response</Button>}
             </div>
         </form>}
@@ -110,6 +126,7 @@ export function SessionList({ bot, base }: { bot: BotRow; base: string }) {
     const [error, setError] = useState('');
     const [busy, setBusy] = useState(false);
     const [usageRevision, setUsageRevision] = useState(0);
+    const [lastRetrieval, setLastRetrieval] = useState<{ threadId: string; report: RetrievalReport }>();
     const path = `${base}/${bot.id}/conversations`;
 
     const refresh = useCallback(async (signal?: AbortSignal) => {
@@ -154,9 +171,12 @@ export function SessionList({ bot, base }: { bot: BotRow; base: string }) {
                 {threads?.length === 0 && <p className="text-sm text-muted-foreground">No conversations yet.</p>}
             </section>
             {thread ? <Transcript key={`${thread.id}:${thread.status}`} thread={thread} path={path}
+                onRetrieval={report => setLastRetrieval(report ? { threadId: thread.id, report } : undefined)}
                 onSettled={() => setUsageRevision(value => value + 1)}/> :
                 <div className={panel}><Empty icon={MessagesSquare} title="Choose a test conversation" description="Create a test to send messages and save replies."/></div>}
         </div>
-        <AiUsage key={bot.id} path={`${base}/${bot.id}/usage`} revision={usageRevision}/>
+        <RetrievalDiagnostics path={`${base}/${bot.id}/retrieval`}
+            report={lastRetrieval?.threadId === thread?.id ? lastRetrieval?.report : undefined}/>
+        <AiUsage path={`${base}/${bot.id}/usage`} revision={usageRevision}/>
     </>;
 }

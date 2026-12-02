@@ -50,6 +50,8 @@ declare
     source uuid := 'a4666666-6666-8666-8666-666666666666';
     run uuid := gen_random_uuid(); job uuid; mark uuid; matches jsonb;
     v text := '[1,' || repeat('0,',1534) || '0]';
+    weaker text := '[0.8,0.6,' || repeat('0,',1533) || '0]';
+    long_passage text := repeat('Relevant text. ',80) || 'End of the indexed passage.';
 begin
     if not has_function_privilege('service_role',reserve_signature,'EXECUTE')
        or has_function_privilege('authenticated',reserve_signature,'EXECUTE')
@@ -120,10 +122,60 @@ begin
        or public.knowledge_search(tenant,site,actor,bot,thread,replace(v,'[1,','[-1,'),'fixture-model',0.8) <> '[]'::jsonb then
         raise exception 'Model and threshold filtering failed';
     end if;
+    update public.chatbots b set draft_widget='{}',draft_ai='{"knowledgeSourceIds":[]}',
+        published_widget='{}',published_ai=jsonb_build_object('knowledgeSourceIds',jsonb_build_array(source))
+    where b.organization_id=tenant and b.website_id=site and b.id=bot;
+    matches := public.knowledge_search_report(tenant,site,actor,bot,thread,null,'fixture-model',0.72);
+    if matches#>>'{report,reason}' is distinct from 'excluded_by_draft'
+       or matches#>'{report,eligibleChunkCount}' is distinct from '0'::jsonb
+       or matches#>'{sources,0,indexedDocumentCount}' is distinct from '1'::jsonb
+       or matches#>'{sources,0,embeddingCount}' is distinct from '1'::jsonb then
+        raise exception 'Ready published source must be excluded when the saved draft is empty';
+    end if;
+    update public.chatbots b set draft_ai=jsonb_build_object('knowledgeSourceIds',jsonb_build_array(source)),
+        published_ai='{"knowledgeSourceIds":[]}'
+    where b.organization_id=tenant and b.website_id=site and b.id=bot;
+    matches := public.knowledge_search_report(tenant,site,actor,bot,thread,v,'fixture-model',0.72);
+    if matches#>>'{report,reason}' is distinct from 'matched'
+       or matches#>'{report,eligibleDocumentCount}' is distinct from '1'::jsonb
+       or matches#>'{report,matchedPassageCount}' is distinct from '1'::jsonb
+       or matches#>>'{passages,0,title}' is distinct from 'Authorized file' then
+        raise exception 'Draft selection or organization/website/chatbot isolation failed';
+    end if;
     begin
-        perform public.knowledge_search(tenant,site,'b4111111-1111-4111-8111-111111111111',bot,thread,v,'fixture-model',0.8);
+        perform public.knowledge_search_report(tenant,site,'c4111111-1111-4111-8111-111111111111',bot,thread,v,'fixture-model',0.72);
+        raise exception 'Expected private thread ownership denial for another administrator';
+    exception when no_data_found then null; end;
+    begin
+        perform public.knowledge_search_report(tenant,site,'b4111111-1111-4111-8111-111111111111',bot,thread,v,'fixture-model',0.8);
         raise exception 'Expected other tenant lookup denial';
     exception when insufficient_privilege then null; end;
+
+    insert into public.document_chunks(organization_id,document_id,content,embedding,chunk_index)
+    select tenant,d.id,x.content,x.embedding::extensions.vector(1536),x.chunk_index
+    from public.documents d cross join (values
+        ('Support is available Monday.',weaker,1),(long_passage,weaker,2)
+    ) as x(content,embedding,chunk_index)
+    where d.organization_id=tenant and d.knowledge_source_id=source;
+    matches := public.knowledge_search_report(tenant,site,actor,bot,thread,v,'fixture-model',0.72);
+    if matches#>'{report,eligibleChunkCount}' is distinct from '3'::jsonb
+       or matches#>'{report,matchedPassageCount}' is distinct from '2'::jsonb
+       or matches#>>'{passages,0,text}' is distinct from 'Support is available Monday.'
+       or matches#>>'{passages,1,text}' is distinct from long_passage then
+        raise exception 'Expected cosine ranking, deduplication, and the full configured passage';
+    end if;
+    update public.document_chunks c set embedding=null
+    from public.documents d where d.organization_id=tenant and d.knowledge_source_id=source
+        and c.organization_id=d.organization_id and c.document_id=d.id;
+    matches := public.knowledge_search_report(tenant,site,actor,bot,thread,null,'fixture-model',0.72);
+    if matches#>>'{report,reason}' is distinct from 'no_eligible_chunks'
+       or public.knowledge_search(tenant,site,actor,bot,thread,null,'fixture-model',0.72) is distinct from 'false'::jsonb then
+        raise exception 'A matching document with missing vectors must not allow embedding preflight';
+    end if;
+    update public.knowledge_sources s set status='pending'
+    where s.organization_id=tenant and s.website_id=site and s.chatbot_id=bot and s.id=source;
+    if public.knowledge_search_report(tenant,site,actor,bot,thread,null,'fixture-model',0.72)#>>'{report,reason}'
+        is distinct from 'source_not_ready' then raise exception 'Expected a non-Ready source to be ineligible'; end if;
     perform public.knowledge_manage(tenant,site,actor,'delete',source,'{}');
     if exists(select 1 from public.documents where knowledge_source_id=source)
        or exists(select 1 from public.document_chunks where content='Support is available Monday.') then

@@ -1,6 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createClient } from '@supabase/supabase-js';
 import { z } from 'zod';
+import { reportQuotaCheckViolation } from '../chat/constraint-diagnostics.js';
 import { EMBEDDING_DIMENSIONS, type EmbedProvider } from '../chat/openai.js';
 import type { Env } from '../env.js';
 import { HttpError } from '../http-error.js';
@@ -51,6 +52,7 @@ export function createKnowledgeStore(env: Env) {
                 const { data } = await (signal ? query.abortSignal(signal) : query);
                 return data;
             } catch (error) {
+                reportQuotaCheckViolation(name, error);
                 const raw = typeof error === 'object' && error !== null ? Reflect.get(error, 'code') : undefined;
                 const response = knowledgeRpcError(typeof raw === 'string' ? raw : '');
                 throw new KnowledgeRpcFailure(response.status, response.message, error, info.status);
