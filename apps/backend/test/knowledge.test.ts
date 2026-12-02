@@ -296,12 +296,18 @@ describe('knowledge ingestion and retrieval', () => {
     it('keeps widget citations in the public format', async () => {
         const rpc = vi.fn().mockResolvedValueOnce(true).mockResolvedValueOnce([
             { documentId: ids.source, title: 'Published PDF', text: 'Published passage', url: null },
+            { documentId: ids.source, title: 'Published PDF', text: 'Another passage', url: null },
+            { documentId: ids.bot, title: 'Published PDF', text: 'Different document with the same title', url: null },
         ]);
         const meter = { embed: vi.fn().mockResolvedValue([vector]), context: vi.fn() };
         const { source: _unused, ...scope } = ids;
         const result = await createRetrieval({ rpc }, meter, options.model, 0.72, 'widget')(scope, 'What is published?', signal);
         expect(rpc).toHaveBeenNthCalledWith(1, 'knowledge_hybrid_search', expect.objectContaining({ query_vector: null, query_text: null }), signal);
-        expect(result.citations).toEqual([{ id: 1, title: 'Published PDF', url: null }]);
+        expect(result.citations).toEqual([
+            { id: 1, documentReference: 1, title: 'Published PDF', url: null },
+            { id: 2, documentReference: 1, title: 'Published PDF', url: null },
+            { id: 3, documentReference: 3, title: 'Published PDF', url: null },
+        ]);
         expect(result.report).toBeUndefined();
     });
 });

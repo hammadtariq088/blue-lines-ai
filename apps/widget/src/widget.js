@@ -56,6 +56,8 @@ function titleCopy(node, label) {
 function mount(script, registry, key, transport, languageHint) {
     const doc = script.ownerDocument;
     const host = el(doc, 'blai-chat-widget');
+    const device = script.dataset.blaiDevice;
+    if (device === 'desktop' || device === 'mobile') host.dataset.blaiDevice = device;
     const shadow = host.attachShadow({ mode: 'closed' });
     const style = el(doc, 'style', css);
     if (script.nonce) style.nonce = script.nonce;

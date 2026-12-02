@@ -6,6 +6,8 @@
   font: normal 14px/1.45 ui-sans-serif, system-ui, sans-serif; color: var(--on-background);
 }
 :host([data-side=left]) { right: auto; left: max(12px, env(safe-area-inset-left)); }
+@media (width < 768px) { :host([data-blai-device=desktop]) { display: none !important; } }
+@media (width >= 768px) { :host([data-blai-device=mobile]) { display: none !important; } }
 *, *::before, *::after { box-sizing: border-box; }
 [hidden] { display: none !important; }
 .shell { display: flex; flex-direction: column; align-items: flex-end; gap: 10px; }

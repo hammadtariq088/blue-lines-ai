@@ -6,7 +6,7 @@ import cors from 'cors';
 import { rateLimit } from 'express-rate-limit';
 import { createClient } from '@supabase/supabase-js';
 import { z } from 'zod';
-import { DEFAULT_KNOWLEDGE_MIN_SIMILARITY, privateChatMessage, widgetSettings, WIDGET_ASSET_PATH } from '@blue-lines/shared';
+import { DEFAULT_KNOWLEDGE_MIN_SIMILARITY, privateChatMessage, widgetSettings, WIDGET_ASSET_PATH, WIDGET_VERSION } from '@blue-lines/shared';
 import type { Env } from '../env.js';
 import { HttpError } from '../http-error.js';
 import { reportQuotaCheckViolation } from '../chat/constraint-diagnostics.js';
@@ -29,7 +29,8 @@ type Options = {
 const visitorSchema = z.object({ session: z.uuid(), tenant: z.uuid(), site: z.uuid(), bot: z.uuid(), publicId: z.uuid(),
     origin: z.string(), live: z.boolean(), widget: widgetSettings });
 const citation = z.object({ id: z.number().int().min(1).max(3), title: z.string().max(180),
-    url: z.string().max(1800).nullable() });
+    url: z.string().max(1800).nullable(), documentReference: z.number().int().min(1).max(3).optional() });
+const publicBot = z.object({ botId: z.uuid() }).strict();
 const history = z.object({ widget: widgetSettings, publicId: z.uuid(), messages: z.array(z.object({
     role: z.enum(['user','assistant']), content: z.string().max(32000), citations: z.array(citation).max(3),
 })).max(60) });
@@ -61,7 +62,7 @@ export function registerWidget(app: Express, options: Options, rpc: Rpc) {
     const tokens = visitorTokens(options.secret);
     const live = Boolean(options.provider);
     if (options.assetDir) {
-        app.get(WIDGET_ASSET_PATH, (_req, res, next) => {
+        app.get(WIDGET_ASSET_PATH, cors({ origin: options.origins, methods: ['GET', 'HEAD'] }), (_req, res, next) => {
             res.set({ 'Cross-Origin-Resource-Policy': 'cross-origin', 'Cache-Control': 'public, max-age=31536000, immutable' });
             res.sendFile('widget.js', { root: options.assetDir!, cacheControl: false }, error => {
                 if (error) {
@@ -80,8 +81,15 @@ export function registerWidget(app: Express, options: Options, rpc: Rpc) {
     rateLimit({ windowMs: 60000, limit: 90, standardHeaders: 'draft-8', legacyHeaders: false }),
     express.json({ limit: '8kb', inflate: false }));
 
+    app.post(root + '/connection', async (req, res) => {
+        const { botId } = publicBot.parse(req.body);
+        const origin = req.get('Origin')!;
+        normalizeConfig(await rpc('widget_connection_status', { public_id: botId, host: widgetOrigin(origin)!.hostname }), origin);
+        res.json({ publicId: botId, widgetVersion: WIDGET_VERSION, mock: !live });
+    });
+
     app.post(root + '/init', async (req, res) => {
-        const { botId } = z.object({ botId: z.uuid() }).strict().parse(req.body);
+        const { botId } = publicBot.parse(req.body);
         const origin = req.get('Origin')!;
         const raw = await rpc('widget_open', { public_id: botId, request_origin: origin,
             host: widgetOrigin(origin)!.hostname, fingerprint: tokens.fingerprint(req.ip ?? 'unknown'), uses_live: live });

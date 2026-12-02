@@ -45,6 +45,15 @@ test('registry deduplicates repeated scripts and staggers independent launchers'
     assert.deepEqual(closed, ['a','c']);
 });
 
+test('groups published document references without merging identically titled documents', () => {
+    const list = sourceLinks(fakeDocument(), [
+        { id: 1, documentReference: 1, title: 'Guide', url: null },
+        { id: 2, documentReference: 1, title: 'Guide', url: null },
+        { id: 3, documentReference: 3, title: 'Guide', url: null },
+    ], 'Sources');
+    assert.deepEqual(list.children.map(item => item.children[0].value), ['[1] [2] Guide', '[3] Guide']);
+});
+
 test('SSE preserves split Unicode and returns citations only on completion', async () => {
     const bytes = new TextEncoder().encode('event: delta\r\ndata: {"text":"سلام"}\r\n\r\nevent: done\ndata: {"citations":[{"id":1}]}\n\n');
     const stream = new ReadableStream({ start(controller) {

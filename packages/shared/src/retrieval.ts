@@ -7,7 +7,7 @@ export const privateChatMessage = z.object({ message: z.string().trim().min(1).m
 const count = z.number().int().nonnegative();
 const matches = count.max(3);
 const similarityScore = z.number().min(-1).max(1);
-export type SourceCitation = { id: number; title: string; url: string | null; documentId?: string };
+export type SourceCitation = { id: number; title: string; url: string | null; documentId?: string; documentReference?: number };
 
 export function safeKnowledgeUrl(raw: string | null) {
     if (!raw || raw.length > 2048) return null;

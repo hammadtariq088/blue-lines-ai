@@ -15,7 +15,8 @@
     "typecheck": "npm run typecheck --workspaces --if-present",
     "lint": "eslint .",
     "test": "npm run test --workspaces --if-present",
-    "test:db": "node scripts/test-db.mjs"
+    "test:db": "node scripts/test-db.mjs",
+    "package:wordpress": "npm run build -w @blue-lines/widget && python3 integrations/wordpress/package.py"
   },
   "devDependencies": {
     "typescript": "^5.9.3",

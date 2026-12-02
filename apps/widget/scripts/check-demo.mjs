@@ -28,18 +28,21 @@ const document = {
     defaultView: { navigator: { onLine: true }, matchMedia: () => ({ matches: false, addEventListener() {} }) },
 };
 const ctx = createContext({ document, setTimeout, AbortSignal: globalThis.AbortSignal, AbortController: globalThis.AbortController, URL, fetch() { throw Error('Unexpected network call'); } });
-function load(id, lang = 'en') {
-    document.currentScript = { ownerDocument: document, dataset: { blaiDemo: id, blaiLang: lang } };
+function load(id, lang = 'en', device) {
+    document.currentScript = { ownerDocument: document, dataset: { blaiDemo: id, blaiLang: lang, blaiDevice: device } };
     runInContext(code, ctx);
 }
 function find(root, className) {
     if (root.className?.split(' ').includes(className)) return root;
     for (const child of root.children ?? []) { const found = find(child, className); if (found) return found; }
 }
-load('english'); load('english'); load('urdu','ur'); load('roman','ur-Latn');
+load('english'); load('english'); load('urdu','ur','mobile'); load('roman','ur-Latn','desktop');
 assert.equal(document.body.children.length, 3);
 const [first, second, third] = document.body.children;
 assert.equal(first.root.mode, 'closed');
+assert.equal(second.dataset.blaiDevice, 'mobile');
+assert.equal(third.dataset.blaiDevice, 'desktop');
+assert.match(code, /data-blai-device=desktop/);
 find(first.root, 'launcher').click();
 await wait(5);
 assert.equal(find(first.root,'window').hidden, false);

@@ -13,7 +13,7 @@ Use the launcher and suggestions. Stop a long reply, open another assistant, res
 3. Keep `WIDGET_DEV_LIVE=false` for mock integration testing. Published configuration and transcripts still use the disposable database. Using the standalone demo avoids even that requirement. The existing live AI and ingestion gates remain off by default.
 4. In **Chatbots → Deployment**, publish the draft and copy the generated async snippet to a private development page with one of the allowed origins. The snippet includes only the public widget ID and asset URL. Publication saves a snapshot and does not establish installation. Chat uses the API origin that serves the script.
 
-The build emits `dist/widget.js`, a standalone `dist/index.html`, and a manifest with size and SRI digest. The development API serves `/widget/assets/0.6.0/widget.js` with immutable caching and a cross-origin resource header. Bump the version in the widget package and shared asset contract before serving different bytes from a versioned URL. The script fetches configuration when the visitor first opens the launcher. The launcher starts in the default theme. Host CSP must permit the widget script and API connection, the Shadow DOM style element, and data-URL PNG assets if used. A script nonce is forwarded to the Shadow DOM stylesheet.
+The build emits `dist/widget.js`, a standalone `dist/index.html`, and a manifest with size and SRI digest. The development API serves `/widget/assets/0.6.1/widget.js` with immutable caching, a cross-origin resource header, and CORS for approved site origins. Bump the version in the widget package and shared asset contract before serving different bytes from a versioned URL. The script fetches configuration when the visitor first opens the launcher. The launcher starts in the default theme. Host CSP must permit the widget script and API connection, the Shadow DOM style element, and data-URL PNG assets if used. A script nonce is forwarded to the Shadow DOM stylesheet. Phase 7 adds an installable WordPress wrapper for this same widget. See [WordPress installation and private testing](../integrations/wordpress/README.md).
 
 ## API and trust boundaries
 
@@ -21,6 +21,7 @@ Development routes are absent by default and cannot be mounted by the production
 
 | Method and path | Purpose |
 | --- | --- |
+| POST `/widget/v1/connection` | Check a published chatbot for the allowed origin and return its public ID, widget version, and mock/live mode. The read-only probe creates no visitor session or quota hold. |
 | POST `/widget/v1/init` | Open a visitor session for `{botId}`, return the validated public widget settings and signed token |
 | GET `/widget/v1/session` | Restore the authenticated visitor's bounded transcript and widget settings |
 | DELETE `/widget/v1/session` | Close the visitor session and delete its messages |

@@ -39,6 +39,13 @@ declare
     bot uuid := 'a6444444-4444-8444-8444-444444444444'; anon_hash text := repeat('a',64);
     one uuid; two uuid; other uuid; mark uuid; raw jsonb; vector text := '[1,' || repeat('0,',1534) || '0]';
 begin
+    raw := public.widget_connection_status(base,host);
+    if raw->>'name' is distinct from 'Published A'
+       or public.widget_connection_status(base,'other.example.org') is not null
+       or has_function_privilege('authenticated','public.widget_connection_status(uuid,text)','EXECUTE')
+       or has_function_privilege('anon','public.widget_connection_status(uuid,text)','EXECUTE') then
+        raise exception 'Widget connection status is not restricted to published hostname and service callers';
+    end if;
     begin
         perform public.widget_open(base,'https://evil.example.org','evil.example.org',anon_hash,false);
         raise exception 'Bad origin accepted';

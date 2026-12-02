@@ -1,7 +1,7 @@
 import { createServer } from 'node:http';
 import { Duplex } from 'node:stream';
 import { describe, expect, it, vi } from 'vitest';
-import { starterDraft, widgetSnippet } from '@blue-lines/shared';
+import { starterDraft, widgetSnippet, WIDGET_ASSET_PATH, WIDGET_VERSION } from '@blue-lines/shared';
 import { createApp } from '../src/app.js';
 import { envSchema } from '../src/env.js';
 import { registerWidget } from '../src/widget/routes.js';
@@ -25,6 +25,7 @@ const header = { Origin: origin };
 function fixture(nodeEnv: 'production' | 'test' = 'test') {
     const rpc = vi.fn(async (name: string, args?: Record<string, unknown>) => {
         if (name === 'widget_open') return { ...scope, widget, draft_ai: 'private fixture', published_ai: 'private too' };
+        if (name === 'widget_connection_status') return args?.public_id === scope.publicId ? widget : null;
         if (name === 'widget_session') {
             if (args?.sid !== scope.session || args?.tenant !== scope.tenant) throw new HttpError(404, 'Session unavailable');
             return { widget, publicId: scope.publicId, messages: [], privateSettings: 'private fixture' };
@@ -63,7 +64,25 @@ describe('development widget security boundary', () => {
             SUPABASE_CHAT_RPC_SERVICE_KEY: 'not-a-real-service-key' }).success).toBe(false);
         const { app, rpc } = fixture('production');
         expect(await request(app, 'POST', '/widget/v1/init', header, { botId: scope.publicId })).toMatch(/^HTTP\/1.1 404/);
+        expect(await request(app, 'POST', '/widget/v1/connection', header, { botId: scope.publicId })).toMatch(/^HTTP\/1.1 404/);
+        expect(await request(app, 'GET', WIDGET_ASSET_PATH, header)).toMatch(/^HTTP\/1.1 404/);
         expect(rpc).not.toHaveBeenCalled();
+    });
+    it('checks the published connection with strict origin and body checks and creates no session', async () => {
+        const { app, rpc } = fixture();
+        const path = '/widget/v1/connection';
+        expect(await request(app, 'POST', path, {}, { botId: scope.publicId })).toMatch(/^HTTP\/1.1 403/);
+        expect(await request(app, 'POST', path, header, { botId: scope.publicId, key: 'unexpected' })).toMatch(/^HTTP\/1.1 400/);
+        expect(rpc).not.toHaveBeenCalled();
+        const wire = await request(app, 'POST', path, header, { botId: scope.publicId });
+        expect(wire).toMatch(/^HTTP\/1.1 200/);
+        expect(wire.toLowerCase()).toContain('access-control-allow-origin: ' + origin);
+        expect(wire).toContain(JSON.stringify({ publicId: scope.publicId, widgetVersion: WIDGET_VERSION, mock: true }));
+        expect(wire).not.toMatch(/"token"|"widget"|"messages"/);
+        expect(rpc).toHaveBeenCalledExactlyOnceWith('widget_connection_status', {
+            public_id: scope.publicId, host: 'widget.example.org',
+        });
+        expect(await request(app, 'POST', path, header, { botId: scope.bot })).toMatch(/^HTTP\/1.1 404/);
     });
     it('issues bound expiring tokens and refuses modification, wrong origin and live escalation', () => {
         const now = 135000;
@@ -117,7 +136,7 @@ describe('development widget security boundary', () => {
 });
 
 function assertSnippet() {
-    expect(widgetSnippet('http://127.0.0.1:4000', scope.publicId)).toContain('widget/assets/0.6.0/widget.js');
+    expect(widgetSnippet('http://127.0.0.1:4000', scope.publicId)).toContain(WIDGET_ASSET_PATH);
     expect(widgetSnippet('https://widget.example.org', scope.publicId)).toContain('data-blai-bot="' + scope.publicId);
     expect(() => widgetSnippet('javascript:alert(1)', scope.publicId)).toThrow();
 }

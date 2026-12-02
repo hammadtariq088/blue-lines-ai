@@ -33,10 +33,16 @@ export function createRetrieval(store: Pick<KnowledgeStore, 'rpc'>, meter: Pick<
         }, signal);
         const scored = mode === 'private' ? searchReport.parse(result) : undefined;
         const rows = scored?.passages ?? matches.parse(result);
-        const citations = rows.map((row, index) => ({
-            id: index + 1, title: row.title, url: safeKnowledgeUrl(row.url),
-            ...(mode === 'private' ? { documentId: row.documentId } : {}),
-        }));
+        const documentReferences = new Map<string, number>();
+        const citations = rows.map((row, index) => {
+            const id = index + 1;
+            const documentReference = documentReferences.get(row.documentId) ?? id;
+            documentReferences.set(row.documentId, documentReference);
+            return {
+                id, title: row.title, url: safeKnowledgeUrl(row.url),
+                ...(mode === 'private' ? { documentId: row.documentId } : { documentReference }),
+            };
+        });
         const diagnostics = scored ? { report: { ...scored.report, contextUsed: search.contextUsed } } : {};
         if (!rows.length) return { instructions: '', citations, ...diagnostics };
         const instructions = [

@@ -62,12 +62,21 @@ export function sourceLinks(doc, rows, label) {
     const values = Array.isArray(rows) ? rows.slice(0, 3) : [];
     const list = el(doc, 'ul', undefined, 'sources');
     list.setAttribute('aria-label', label);
+    const documents = new Map();
     for (const row of values) {
         if (!row || typeof row.title !== 'string' || !Number.isInteger(row.id) || row.id < 1 || row.id > 3) continue;
-        const item = el(doc, 'li');
-        const title = '[' + row.id + '] ' + row.title.slice(0, 180);
         const url = safeLink(row.url);
-        item.append(url ? link(doc, title, url) : doc.createTextNode(title));
+        const reference = row.documentReference;
+        const key = Number.isInteger(reference) && reference >= 1 && reference <= row.id
+            ? 'document:' + reference : JSON.stringify([row.title, url]);
+        const group = documents.get(key);
+        if (group) group.references.push(row.id);
+        else documents.set(key, { title: row.title.slice(0, 180), url, references: [row.id] });
+    }
+    for (const group of documents.values()) {
+        const item = el(doc, 'li');
+        const title = group.references.map(id => '[' + id + ']').join(' ') + ' ' + group.title;
+        item.append(group.url ? link(doc, title, group.url) : doc.createTextNode(title));
         list.append(item);
     }
     return list;
