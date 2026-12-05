@@ -1,10 +1,10 @@
 # Blue Lines AI
 
-Blue Lines Tech's multi-tenant chatbot SaaS foundation. Phase 1 implements identity, organization/website management, and security boundaries. AI, crawling, widgets, WordPress integration, WooCommerce, and billing are **not implemented**.
+Blue Lines Tech's multi-tenant chatbot SaaS. Use the [Vercel and Render deployment runbook](docs/vercel-render-deployment.md) for production setup, feature activation, and rollback.
 
 ## Requirements
 
-- Node.js 22+ (Node 24 recommended), npm 10+ and registry access.
+- Node.js 22.12+ on the 22.x line, or Node 24 (Render is pinned to 24.23.0), npm 10+ and registry access.
 - A dedicated Supabase project, or Supabase CLI plus Docker for local Supabase.
 - PostgreSQL connection access to a disposable Supabase database for integration tests.
 
@@ -31,7 +31,7 @@ Populate the environment files with your project's URL and public anon key. Thes
 | CREDENTIAL_ENCRYPTION_KEY | backend | Optional in Phase 1; 64 hex characters from `openssl rand -hex 32` before enabling credential persistence |
 | TEST_DATABASE_URL | test runner | Privileged connection to a disposable migrated Supabase database |
 
-No OpenAI API key or Supabase service-role key is required. Frontend public variables are embedded at build time; rebuild when changing them.
+The base dashboard and API require only the Supabase public key. Optional AI runtimes use server-side credentials. Frontend public variables are embedded at build time; rebuild when changing them.
 
 ## Database and authentication
 

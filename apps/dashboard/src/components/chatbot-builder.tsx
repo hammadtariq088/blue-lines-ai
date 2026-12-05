@@ -235,7 +235,7 @@ function BuilderEditor({ detail, host, organization, website, base, liveBase, li
             </div>
             {summary?.publishedAt && summary.publicId && <label className="block text-sm font-medium">Installation snippet
                 <textarea readOnly rows={3} spellCheck={false} className={field + ' font-mono'} value={widgetSnippet(publicEnv().api, summary.publicId)}/>
-                <span className="mt-1 block text-xs text-muted-foreground">For an approved development website. Production widget routes remain disabled.</span>
+                <span className="mt-1 block text-xs text-muted-foreground">Requires a published chatbot and an approved website origin on the API.</span>
             </label>}
             {confirmDelete && <section aria-label="Confirm chatbot deletion" className="space-y-3 rounded-lg border border-red-400 p-3 text-sm">
                 <p>Delete this chatbot, its test conversations, and its assigned knowledge sources?</p>

@@ -191,8 +191,8 @@ export function formatKnowledgeDiagnostic(error: unknown, warning = false) {
     return `Knowledge ${warning ? 'warning' : 'failed'} [${diagnostic.stage}/${diagnostic.code}${safe.length ? ' ' + safe.join(' ') : ''}] ${messages[diagnostic.code]}`;
 }
 
-export function readKnowledgeCommandEnv(values: NodeJS.ProcessEnv, cleanup: boolean) {
-    if (values.NODE_ENV === 'production' || values.NODE_ENV === 'test') {
+export function readKnowledgeCommandEnv(values: NodeJS.ProcessEnv, cleanup: boolean, production = false) {
+    if (!production && (values.NODE_ENV === 'production' || values.NODE_ENV === 'test')) {
         throw new KnowledgeDiagnostic('enablement', 'DEVELOPMENT_REQUIRED');
     }
     const result = envSchema.safeParse(values);
@@ -212,6 +212,16 @@ export function readKnowledgeCommandEnv(values: NodeJS.ProcessEnv, cleanup: bool
         throw new KnowledgeDiagnostic('environment', 'ENV_INVALID', undefined, undefined, [...fields].sort());
     }
     const env = result.data;
+    if (production) {
+        if (env.NODE_ENV !== 'production' || !env.SUPABASE_PRODUCTION_RPC_KEY || env.PRODUCTION_KNOWLEDGE_ENABLED !== 'true') {
+            throw new KnowledgeDiagnostic('environment', 'ENV_INVALID', undefined, undefined,
+                ['NODE_ENV', 'SUPABASE_PRODUCTION_RPC_KEY', 'PRODUCTION_KNOWLEDGE_ENABLED']);
+        }
+        if (!cleanup && env.PRODUCTION_INGESTION_ENABLED !== 'true') {
+            throw new KnowledgeDiagnostic('environment', 'ENV_INVALID', undefined, undefined, ['PRODUCTION_INGESTION_ENABLED']);
+        }
+        return env;
+    }
     if (env.NODE_ENV !== 'development') throw new KnowledgeDiagnostic('enablement', 'DEVELOPMENT_REQUIRED');
     if (env.KNOWLEDGE_ENABLED !== 'true') throw new KnowledgeDiagnostic('enablement', 'KNOWLEDGE_DISABLED');
     if (!cleanup && env.KNOWLEDGE_INGESTION_ENABLED !== 'true') throw new KnowledgeDiagnostic('enablement', 'INGESTION_DISABLED');

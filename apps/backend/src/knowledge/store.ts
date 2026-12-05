@@ -3,6 +3,7 @@ import { createClient } from '@supabase/supabase-js';
 import { z } from 'zod';
 import { reportQuotaCheckViolation } from '../chat/constraint-diagnostics.js';
 import { EMBEDDING_DIMENSIONS, type EmbedProvider } from '../chat/openai.js';
+import { runtimeFeatures } from '../production.js';
 import type { Env } from '../env.js';
 import { HttpError } from '../http-error.js';
 import { diagnose, KnowledgeDiagnostic, KnowledgeRpcFailure } from './diagnostics.js';
@@ -25,11 +26,12 @@ export function knowledgeRpcError(code: string) {
 }
 
 export function createKnowledgeStore(env: Env) {
-    if (env.KNOWLEDGE_ENABLED !== 'true' || env.NODE_ENV !== 'development' || !env.SUPABASE_CHAT_RPC_SERVICE_KEY) {
+    const { knowledge, rpcKey } = runtimeFeatures(env);
+    if (!knowledge || !rpcKey) {
         throw new Error('Private knowledge base is disabled');
     }
     const rpcResponse = new AsyncLocalStorage<{ status?: number }>();
-    const db = createClient(env.SUPABASE_URL, env.SUPABASE_CHAT_RPC_SERVICE_KEY, {
+    const db = createClient(env.SUPABASE_URL, rpcKey, {
         auth: { persistSession: false, autoRefreshToken: false },
         global: { fetch: (url, init) => {
             const timeout = AbortSignal.timeout(15_000);

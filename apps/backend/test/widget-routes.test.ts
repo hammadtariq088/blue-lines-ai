@@ -22,20 +22,24 @@ const environment = { PORT: 4000, SUPABASE_URL: 'https://supabase.example.invali
     SUPABASE_ANON_KEY: 'fixture-public-api-key', CORS_ORIGINS: [origin] };
 const header = { Origin: origin };
 
-function fixture(nodeEnv: 'production' | 'test' = 'test') {
+function fixture(nodeEnv: 'production' | 'test' = 'test', productionEnabled = false) {
+    const visitor = { ...scope, live: productionEnabled };
+    const provider = productionEnabled ? async function* () {
+        yield { type: 'done' as const, usage: { input_tokens: 0, output_tokens: 0 }, limited: false };
+    } : undefined;
     const rpc = vi.fn(async (name: string, args?: Record<string, unknown>) => {
-        if (name === 'widget_open') return { ...scope, widget, draft_ai: 'private fixture', published_ai: 'private too' };
+        if (name === 'widget_open') return { ...visitor, widget, draft_ai: 'private fixture', published_ai: 'private too' };
         if (name === 'widget_connection_status') return args?.public_id === scope.publicId ? widget : null;
         if (name === 'widget_session') {
-            if (args?.sid !== scope.session || args?.tenant !== scope.tenant) throw new HttpError(404, 'Session unavailable');
+            if (args?.sid !== scope.session || args?.tenant !== scope.tenant || args?.uses_live !== visitor.live) throw new HttpError(404, 'Session unavailable');
             return { widget, publicId: scope.publicId, messages: [], privateSettings: 'private fixture' };
         }
         if (name === 'widget_begin') return { turn, business: 'Fixture', history: [],
             settings: { instructions: 'Protected instructions', contact: '', dailyTokens: 100000, requestsPerMinute: 3 } };
         return null;
     });
-    const app = createApp({ ...environment, NODE_ENV: nodeEnv }, undefined, undefined, instance => registerWidget(instance, {
-        origins: [origin], secret, projectLimit: 100000, maxOutput: 512, model: 'local-mock', inputRate: 0, outputRate: 0,
+    const app = createApp({ ...environment, NODE_ENV: nodeEnv, PRODUCTION_WIDGET_ENABLED: productionEnabled ? 'true' : undefined }, async () => { throw new HttpError(401, 'Invalid or expired token'); }, undefined, instance => registerWidget(instance, {
+        origins: [origin], secret, provider, projectLimit: 100000, maxOutput: 512, model: 'local-mock', inputRate: 0, outputRate: 0,
     }, rpc));
     return { app, rpc };
 }
@@ -58,7 +62,7 @@ async function request(app: ReturnType<typeof createApp>, method: string, path: 
 }
 
 describe('development widget security boundary', () => {
-    it('rejects production activation and never mounts production widget routes', async () => {
+    it('rejects development activation and keeps production widget routes off by default', async () => {
         expect(envSchema.safeParse({ ...environment, NODE_ENV: 'production', CORS_ORIGINS: origin,
             WIDGET_DEV_ENABLED: 'true', WIDGET_SESSION_SIGNING_KEY: secret, WIDGET_DEV_ORIGINS: origin,
             SUPABASE_CHAT_RPC_SERVICE_KEY: 'not-a-real-service-key' }).success).toBe(false);
@@ -140,3 +144,22 @@ function assertSnippet() {
     expect(widgetSnippet('https://widget.example.org', scope.publicId)).toContain('data-blai-bot="' + scope.publicId);
     expect(() => widgetSnippet('javascript:alert(1)', scope.publicId)).toThrow();
 }
+
+it('isolates production visitor sessions and streams public responses without private test access', async () => {
+    const { app, rpc } = fixture('production', true);
+    expect(await request(app, 'POST', '/widget/v1/init', { Origin: origin + ':444' }, { botId: scope.publicId })).toMatch(/^HTTP\/1.1 403/);
+    const opened = await request(app, 'POST', '/widget/v1/init', header, { botId: scope.publicId });
+    expect(opened).toMatch(/^HTTP\/1.1 200/);
+    const token = /"token":"([^"]+)"/.exec(opened)?.[1];
+    expect(tokens.verify(token!, origin, true)).toEqual({ ...scope, live: true });
+    expect(await request(app, 'GET', '/widget/v1/session', { ...header, Authorization: 'Bearer ' + tokens.issue(scope) })).toMatch(/^HTTP\/1.1 401/);
+    expect(await request(app, 'GET', '/widget/v1/session', { ...header, Authorization: 'Bearer ' + tokens.issue({ ...scope, live: true, session: turn }) })).toMatch(/^HTTP\/1.1 404/);
+    const auth = { ...header, Authorization: 'Bearer ' + token };
+    expect(await request(app, 'GET', `/api/organizations/${scope.tenant}/websites/${scope.site}/internal-chat/chatbots`, auth)).toMatch(/^HTTP\/1.1 401/);
+    const stream = await request(app, 'POST', '/widget/v1/messages', auth, { message: 'Hello' });
+    expect(stream).toContain('text/event-stream');
+    expect(stream).toContain('event: done');
+    expect(rpc).toHaveBeenLastCalledWith('widget_finish', expect.objectContaining({
+        sid: scope.session, uses_live: true, result: 'completed',
+    }));
+});

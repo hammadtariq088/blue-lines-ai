@@ -3,6 +3,7 @@ import { once } from 'node:events';
 import type { Express, Response } from 'express';
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import { z } from 'zod';
+import { runtimeFeatures } from '../production.js';
 import type { Env } from '../env.js';
 import { HttpError } from '../http-error.js';
 import type { Retrieve } from '../knowledge/retrieve.js';
@@ -35,7 +36,7 @@ export const reservationSchema = z.object({
 
 type Scope = { tenant: string; site: string; actor: string };
 type Caller = { db: SupabaseClient; userId: string; role?: string };
-type ChatOptions = { timeoutMs?: number; maxOutput: number; projectLimit: number; model: string; inputRate: number; outputRate: number;
+type ChatOptions = { production?: boolean; timeoutMs?: number; maxOutput: number; projectLimit: number; model: string; inputRate: number; outputRate: number;
     knowledge?: { model: string; threshold: number } };
 type Rpc = (name: string, args: Record<string, unknown>) => Promise<unknown>;
 
@@ -86,11 +87,11 @@ export function registerInternalChat(app: Express, provider: ChatProvider, optio
         checkDb(error);
         res.json({ data });
     });
-    app.post(bots, async (req, res) => {
+    if (!options.production) app.post(bots, async (req, res) => {
         const data = await rpc('chat_test_manage', { ...scope(res), operation: 'create_bot', bot: null, thread: null, payload: configuration.parse(req.body) });
         res.status(201).json({ data });
     });
-    app.patch(bots + '/:botId', async (req, res) => {
+    if (!options.production) app.patch(bots + '/:botId', async (req, res) => {
         const s = await botScope(res, req.params.botId);
         const data = await rpc('chat_test_manage', { ...s, operation: 'configure_bot', thread: null, payload: configuration.parse(req.body) });
         res.json({ data });
@@ -123,15 +124,20 @@ export function registerInternalChat(app: Express, provider: ChatProvider, optio
         checkDb(error);
         res.json({ data });
     });
+    async function manageConversation(res: Response, botId: unknown, operation: string, thread: string | null) {
+        const s = await botScope(res, botId);
+        if (!options.production) return rpc('chat_test_manage', { ...s, operation, thread, payload: {} });
+        const { tenant, site, bot } = s;
+        const { data, error } = await caller(res).db.rpc('manage_test_conversation', { tenant, site, bot, thread, operation });
+        if (error) throw mapChatRpcError(error.code, error.message, error.details);
+        return data;
+    }
+
     app.post(threads, async (req, res) => {
-        const s = await botScope(res, req.params.botId);
-        const data = await rpc('chat_test_manage', { ...s, operation: 'create_thread', thread: null, payload: {} });
-        res.status(201).json({ data });
+        res.status(201).json({ data: await manageConversation(res, req.params.botId, 'create_thread', null) });
     });
     app.patch(threads + '/:threadId/close', async (req, res) => {
-        const s = await botScope(res, req.params.botId);
-        const data = await rpc('chat_test_manage', { ...s, operation: 'close_thread', thread: uuid.parse(req.params.threadId), payload: {} });
-        res.json({ data });
+        res.json({ data: await manageConversation(res, req.params.botId, 'close_thread', uuid.parse(req.params.threadId)) });
     });
     app.get(threads + '/:threadId/messages', async (req, res) => {
         const s = await botScope(res, req.params.botId);
@@ -230,19 +236,19 @@ export function registerInternalChat(app: Express, provider: ChatProvider, optio
 }
 
 export function createInternalChat(env: Env, provider: ChatProvider, retrieve?: Retrieve) {
-    if (env.INTERNAL_CHAT_ENABLED !== 'true' || env.NODE_ENV !== 'development' || env.OPENAI_LIVE_TEST_APPROVED !== 'true'
-        || !env.SUPABASE_CHAT_RPC_SERVICE_KEY || !env.OPENAI_CHAT_MODEL || !env.OPENAI_MAX_OUTPUT_TOKENS
+    const features = runtimeFeatures(env);
+    if (!features.testChat || !features.rpcKey || !env.OPENAI_CHAT_MODEL || !env.OPENAI_MAX_OUTPUT_TOKENS
         || !env.OPENAI_DAILY_TOKEN_BUDGET || !env.OPENAI_INPUT_USD_PER_MILLION || !env.OPENAI_OUTPUT_USD_PER_MILLION) {
         throw new Error('Private chat is not enabled with an approved budget');
     }
-    const db = createClient(env.SUPABASE_URL, env.SUPABASE_CHAT_RPC_SERVICE_KEY, {
+    const db = createClient(env.SUPABASE_URL, features.rpcKey, {
         auth: { persistSession: false, autoRefreshToken: false },
         global: { fetch: (resource, init) => fetch(resource, { ...init, signal: AbortSignal.timeout(5000) }) },
     });
     return (app: Express) => registerInternalChat(app, provider, {
-        maxOutput: env.OPENAI_MAX_OUTPUT_TOKENS!, model: env.OPENAI_CHAT_MODEL!,
+        production: env.NODE_ENV === 'production', maxOutput: env.OPENAI_MAX_OUTPUT_TOKENS!, model: env.OPENAI_CHAT_MODEL!,
         projectLimit: env.OPENAI_DAILY_TOKEN_BUDGET!, inputRate: env.OPENAI_INPUT_USD_PER_MILLION!, outputRate: env.OPENAI_OUTPUT_USD_PER_MILLION!,
-        knowledge: env.KNOWLEDGE_ENABLED === 'true' && env.OPENAI_EMBEDDING_MODEL ? {
+        knowledge: features.knowledge && env.OPENAI_EMBEDDING_MODEL ? {
             model: env.OPENAI_EMBEDDING_MODEL, threshold: env.KNOWLEDGE_MIN_SIMILARITY ?? DEFAULT_KNOWLEDGE_MIN_SIMILARITY,
         } : undefined,
     }, async (name, args) => {

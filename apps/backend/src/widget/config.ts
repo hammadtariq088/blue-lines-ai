@@ -3,7 +3,8 @@ import { z } from 'zod';
 export function widgetOrigin(value: string) {
     try {
         const url = new URL(value);
-        if (url.origin === value && ['https:', 'http:'].includes(url.protocol) && !url.username && !url.password) return url;
+        if (url.origin === value && ['https:', 'http:'].includes(url.protocol) &&
+            /^[a-z0-9.-]+$/.test(url.hostname) && !url.username && !url.password) return url;
     } catch { /* Invalid origin. */ }
 }
 

@@ -17,6 +17,7 @@ import { buildInstructions, estimateUsage, privateOutputGuard, privatePolicy, st
 import { createRetrieval, type Retrieve } from '../knowledge/retrieve.js';
 import { meteredEmbeddings } from '../knowledge/store.js';
 import { visitorTokens, type VisitorScope } from './tokens.js';
+import { runtimeFeatures } from '../production.js';
 import { widgetOrigin } from './config.js';
 
 const root = '/widget/v1';
@@ -63,10 +64,11 @@ export function registerWidget(app: Express, options: Options, rpc: Rpc) {
     const live = Boolean(options.provider);
     if (options.assetDir) {
         app.get(WIDGET_ASSET_PATH, cors({ origin: options.origins, methods: ['GET', 'HEAD'] }), (_req, res, next) => {
+            res.vary('Origin');
             res.set({ 'Cross-Origin-Resource-Policy': 'cross-origin', 'Cache-Control': 'public, max-age=31536000, immutable' });
             res.sendFile('widget.js', { root: options.assetDir!, cacheControl: false }, error => {
                 if (error) {
-                    res.setHeader('Cache-Control', 'no-store');
+                    if (!res.headersSent) res.setHeader('Cache-Control', 'no-store');
                     next(new HttpError(404, 'Build the widget assets first'));
                 }
             });
@@ -74,6 +76,7 @@ export function registerWidget(app: Express, options: Options, rpc: Rpc) {
     }
     app.use(root, (req, res, next) => {
         const origin = req.get('Origin');
+        res.vary('Origin');
         if (!origin || !options.origins.includes(origin) || !widgetOrigin(origin)) throw new HttpError(403, 'Origin is not allowed');
         res.set({ 'Cache-Control': 'no-store', 'Cross-Origin-Resource-Policy': 'cross-origin' });
         next();
@@ -184,7 +187,20 @@ export function createDevelopmentWidget(env: Env, provider?: ChatProvider, embed
         !env.WIDGET_SESSION_SIGNING_KEY || !env.WIDGET_DEV_ORIGINS || Boolean(provider) !== (env.WIDGET_DEV_LIVE === 'true')) {
         throw new Error('Development widget is disabled');
     }
-    const db = createClient(env.SUPABASE_URL, env.SUPABASE_CHAT_RPC_SERVICE_KEY, {
+    return createWidget(env, env.SUPABASE_CHAT_RPC_SERVICE_KEY, env.WIDGET_DEV_ORIGINS, env.WIDGET_SESSION_SIGNING_KEY, provider, embed);
+}
+
+export function createProductionWidget(env: Env, provider: ChatProvider, embed: EmbedProvider) {
+    const features = runtimeFeatures(env);
+    if (env.NODE_ENV !== 'production' || !features.widget || !features.rag || !features.rpcKey ||
+        !env.PRODUCTION_WIDGET_ORIGINS || !env.PRODUCTION_WIDGET_SIGNING_KEY) {
+        throw new Error('Production widget is disabled');
+    }
+    return createWidget(env, features.rpcKey, env.PRODUCTION_WIDGET_ORIGINS, env.PRODUCTION_WIDGET_SIGNING_KEY, provider, embed);
+}
+
+function createWidget(env: Env, key: string, origins: string[], secret: string, provider?: ChatProvider, embed?: EmbedProvider) {
+    const db = createClient(env.SUPABASE_URL, key, {
         auth: { persistSession: false, autoRefreshToken: false },
         global: { fetch: (url, init) => {
             const deadline = AbortSignal.timeout(8000);
@@ -205,11 +221,11 @@ export function createDevelopmentWidget(env: Env, provider?: ChatProvider, embed
     };
     const projectLimit = env.OPENAI_DAILY_TOKEN_BUDGET ?? 200000;
     return (app: Express) => registerWidget(app, {
-        origins: env.WIDGET_DEV_ORIGINS!, secret: env.WIDGET_SESSION_SIGNING_KEY!, provider,
+        origins, secret, provider,
         assetDir: resolve(env.WIDGET_ASSET_DIR ?? '../widget/dist'), projectLimit, maxOutput: env.OPENAI_MAX_OUTPUT_TOKENS ?? 512,
         model: provider ? env.OPENAI_CHAT_MODEL! : 'local-mock', inputRate: env.OPENAI_INPUT_USD_PER_MILLION ?? 0,
         outputRate: env.OPENAI_OUTPUT_USD_PER_MILLION ?? 0,
-        retrieve: embed && provider && env.KNOWLEDGE_RAG_ENABLED === 'true' ? (scope, turn) => {
+        retrieve: embed && provider && runtimeFeatures(env).rag ? (scope, turn) => {
             const model = env.OPENAI_EMBEDDING_MODEL!;
             const args = scopeArgs(scope);
             const scoped: Rpc = (name, p = {}, signal) => {

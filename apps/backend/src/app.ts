@@ -8,6 +8,7 @@ import { ZodError } from 'zod';
 import { organizationSchema, websiteSchema, websitePatchSchema, idSchema, type MemberRole } from '@blue-lines/shared';
 import type { Env } from './env.js';
 import { isBuilderPath } from './builder/routes.js';
+import { runtimeFeatures } from './production.js';
 import { HttpError } from './http-error.js';
 export { HttpError } from './http-error.js';
 type Context = {
@@ -23,28 +24,38 @@ function check(error: {
     if (error)
         throw new HttpError(error.code === '23505' ? 409 : error.code === '42501' ? 403 : 500, error.code === '23505' ? 'Record already exists' : error.code === '42501' ? 'Forbidden' : 'Database operation failed');
 }
-export function createApp(env: Env, authenticate?: Authenticator, configureInternalChat?: (app: express.Express) => void, configureWidget?: (app: express.Express) => void) {
+export function createApp(env: Env, authenticate?: Authenticator, configureInternalChat?: (app: express.Express) => void, configureWidget?: (app: express.Express) => void, isReady?: () => Promise<boolean>) {
     const app = express();
     app.disable('x-powered-by');
+    if (env.NODE_ENV === 'production') app.set('trust proxy', env.RENDER_TRUST_PROXY_HOPS ?? 0);
     app.use((_req, res, next) => { res.locals.requestId = randomUUID(); res.setHeader('X-Request-ID', res.locals.requestId); next(); });
     app.use(helmet());
-    if (env.NODE_ENV !== 'production') configureWidget?.(app);
+    if (env.NODE_ENV !== 'production' || runtimeFeatures(env).widget) configureWidget?.(app);
     app.use(cors({ origin(origin, cb) {
             if (!origin || env.CORS_ORIGINS.includes(origin))
                 cb(null, true);
             else
                 cb(new HttpError(403, 'Origin is not allowed'));
         }, methods: ['GET', 'POST', 'PATCH', 'DELETE', 'OPTIONS'], allowedHeaders: ['Authorization', 'Content-Type'] }));
+    app.get('/health', (_req, res) => res.json({ status: 'ok', service: 'blue-lines-ai-api' }));
+    app.get('/ready', async (_req, res) => {
+        const ready = isReady ? await isReady() : false;
+        res.set('Cache-Control', 'no-store').status(ready ? 200 : 503).json({ status: ready ? 'ready' : 'unavailable' });
+    });
     const json = express.json({ limit: '32kb' });
     app.use((req, res, next) => isBuilderPath(req.path) ? next() : json(req, res, next));
-    app.get('/health', (_req, res) => res.json({ status: 'ok', service: 'blue-lines-ai-api' }));
     app.use('/api', rateLimit({ windowMs: 60000, limit: 120, standardHeaders: 'draft-8', legacyHeaders: false, message: { error: { message: 'Too many requests' } } }));
     app.use('/api', async (req, res, next) => {
         const match = /^Bearer ([^\s]+)$/.exec(req.headers.authorization ?? '');
         if (!match)
             throw new HttpError(401, 'Authentication required');
         const auth = authenticate ?? (async (token: string) => {
-            const db = createClient(env.SUPABASE_URL, env.SUPABASE_ANON_KEY, { global: { headers: { Authorization: `Bearer ${token}` } }, auth: { persistSession: false, autoRefreshToken: false } });
+            const db = createClient(env.SUPABASE_URL, env.SUPABASE_ANON_KEY, { global: {
+                headers: { Authorization: `Bearer ${token}` },
+                fetch: (url, init) => fetch(url, { ...init, signal: AbortSignal.any(
+                    [AbortSignal.timeout(8000), ...(init?.signal ? [init.signal] : [])],
+                ) }),
+            }, auth: { persistSession: false, autoRefreshToken: false } });
             const { data, error } = await db.auth.getUser(token);
             if (isAuthRetryableFetchError(error))
                 throw new HttpError(503, 'Authentication service temporarily unavailable');
@@ -129,6 +140,10 @@ export function createApp(env: Env, authenticate?: Authenticator, configureInter
     configureInternalChat?.(app);
     app.use((_req, _res, next) => next(new HttpError(404, 'Not found')));
     app.use((error: unknown, _req: Request, res: Response, _next: NextFunction) => {
+        if (res.headersSent) {
+            res.destroy();
+            return;
+        }
         const status = error instanceof ZodError ? 400 : error instanceof HttpError ? error.status : (error as {
             status?: number;
         })?.status === 413 ? 413 : error instanceof SyntaxError ? 400 : 500;

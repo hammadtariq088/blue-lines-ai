@@ -146,7 +146,7 @@ function Sources({ base }: { base: string }) {
                                 disabled={busy || !directory.capabilities.ingestion || (isWebsite(source.source_type) && !directory.capabilities.crawl) || (isFile(source.source_type) && !source.file_ready)}
                                 onClick={() => void action(async () => {
                                     const result = await api<{ jobId: string }>(`${base}/${source.id}/jobs`, { method: 'POST' });
-                                    setNotice(`Queued job ${result.jobId}. Run it on the private development worker.`);
+                                    setNotice(`Queued job ${result.jobId}. Give this ID to the operator of the approved ingestion job.`);
                                 })}>{source.status === 'ready' ? 'Re-index' : source.status === 'failed' ? 'Retry' : 'Queue indexing'}</Button>}
                             <Button variant="ghost" disabled={busy} onClick={() => void action(async () => {
                                 setEditor(await api<Editor>(`${base}/${source.id}`));

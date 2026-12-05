@@ -5,7 +5,7 @@ import { z } from 'zod';
 import { HttpError } from '../http-error.js';
 import { MAX_FILE_BYTES, validateFile } from './content.js';
 import { approvedUrl } from './crawl.js';
-import type { KnowledgeScope, KnowledgeStore } from './store.js';
+import { knowledgeRpcError, type KnowledgeScope, type KnowledgeStore } from './store.js';
 
 const root = '/api/organizations/:organizationId/websites/:websiteId/knowledge';
 const common = { title: z.string().trim().min(2).max(180), bot: z.uuid() };
@@ -17,7 +17,7 @@ const sourceInput = z.discriminatedUnion('type', [
 const result = z.object({ id: z.uuid(), jobId: z.uuid().nullable().optional(), path: z.string().nullable().optional() });
 type Caller = { db: SupabaseClient; userId: string; role?: string };
 
-export function registerKnowledge(app: Express, store: KnowledgeStore, options: { ingestion: boolean; crawl: boolean }) {
+export function registerKnowledge(app: Express, store: KnowledgeStore | undefined, options: { production?: boolean; ingestion: boolean; crawl: boolean }) {
     const caller = (res: Response) => res.locals.context as Caller;
     const scope = (res: Response) => res.locals.knowledgeScope as KnowledgeScope & { url: string };
     app.use(root, async (req, res, next) => {
@@ -31,8 +31,14 @@ export function registerKnowledge(app: Express, store: KnowledgeStore, options: 
         res.locals.knowledgeScope = { tenant, site, actor: userId, url: data.url };
         next();
     });
-    function manage(res: Response, operation: string, source: string, payload = {}) {
+    async function manage(res: Response, operation: string, source: string, payload = {}) {
         const { tenant, site, actor } = scope(res);
+        if (options.production && operation !== 'queue') {
+            const { data, error } = await caller(res).db.rpc('manage_knowledge_source', { tenant, site, source, operation, payload });
+            if (error) throw knowledgeRpcError(error.code);
+            return data;
+        }
+        if (!store) throw new HttpError(503, 'Knowledge ingestion unavailable');
         return store.rpc('knowledge_manage', { tenant, site, actor, operation, source, payload });
     }
     function validatedSource(raw: unknown, siteUrl: string) {
@@ -57,7 +63,7 @@ export function registerKnowledge(app: Express, store: KnowledgeStore, options: 
             .eq('organization_id', tenant).eq('website_id', site).not('source_type', 'is', null)
             .order('created_at', { ascending: false }).limit(50);
         if (error) throw new HttpError(503, 'Knowledge source list unavailable');
-        res.json({ data: { sources: data, capabilities: options } });
+        res.json({ data: { sources: data, capabilities: { ingestion: options.ingestion, crawl: options.crawl } } });
     });
     app.get(root + '/:sourceId', async (req, res) => {
         res.json({ data: await manage(res, 'detail', z.uuid().parse(req.params.sourceId)) });
@@ -71,7 +77,7 @@ export function registerKnowledge(app: Express, store: KnowledgeStore, options: 
     app.post(root + '/files', express.raw({ type: ['application/pdf','text/plain'], limit: MAX_FILE_BYTES }), async (req, res) => {
         const type = req.is('application/pdf') ? 'pdf' : req.is('text/plain') ? 'txt' : null;
         if (!type || !Buffer.isBuffer(req.body)) throw new HttpError(400, 'Upload a PDF or UTF-8 text file');
-        const metadata = z.object(common).parse(req.query);
+        const metadata = z.strictObject(common).parse(req.query);
         try { validateFile(req.body, type); }
         catch { throw new HttpError(400, 'File type, size, or encoding is invalid'); }
         const source = randomUUID();
@@ -80,7 +86,13 @@ export function registerKnowledge(app: Express, store: KnowledgeStore, options: 
         const created = result.parse(await manage(res, 'create', source, { ...metadata, type }));
         if (created.path !== expectedPath) throw new HttpError(503, 'Private attachment scope could not be verified');
         // A failed upload leaves an identifiable source for authorized cleanup.
-        await store.upload(expectedPath, req.body, type === 'pdf' ? 'application/pdf' : 'text/plain');
+        const contentType = type === 'pdf' ? 'application/pdf' : 'text/plain';
+        if (options.production) {
+            const { error } = await caller(res).db.storage.from('knowledge-documents').upload(expectedPath, req.body, { contentType, upsert: false });
+            if (error) throw new HttpError(503, 'Private file upload failed');
+        } else {
+            await store!.upload(expectedPath, req.body, contentType);
+        }
         await manage(res, 'uploaded', source);
         res.status(201).json({ data: { id: source } });
     });
@@ -89,7 +101,7 @@ export function registerKnowledge(app: Express, store: KnowledgeStore, options: 
         res.json({ data: { id: data.id } });
     });
     app.post(root + '/:sourceId/jobs', async (req, res) => {
-        if (!options.ingestion) throw new HttpError(409, 'Private ingestion is disabled');
+        if (!options.ingestion) throw new HttpError(409, 'Knowledge ingestion is disabled');
         const source = z.uuid().parse(req.params.sourceId);
         const details = z.object({ type: z.string() }).parse(await manage(res, 'detail', source));
         if ((details.type === 'url' || details.type === 'sitemap') && !options.crawl) throw new HttpError(409, 'Website crawling is disabled');
@@ -104,7 +116,7 @@ export function registerKnowledge(app: Express, store: KnowledgeStore, options: 
         const source = z.uuid().parse(req.params.sourceId);
         const data = result.parse(await manage(res, 'delete', source));
         const { tenant, site } = scope(res);
-        if (data.path === `${tenant}/${site}/${source}.pdf` || data.path === `${tenant}/${site}/${source}.txt`) {
+        if (!options.production && store && (data.path === `${tenant}/${site}/${source}.pdf` || data.path === `${tenant}/${site}/${source}.txt`)) {
             await store.cleanup(data.path).catch(() => {});
         }
         res.status(204).end();

@@ -9,5 +9,7 @@
     "test:demo": "node scripts/check-demo.mjs",
     "demo": "node scripts/demo.mjs"
   },
-  "devDependencies": { "esbuild": "0.27.7" }
+  "devDependencies": {
+    "esbuild": "0.28.2"
+  }
 }

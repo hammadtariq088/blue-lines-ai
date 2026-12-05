@@ -9,6 +9,7 @@
     "start": "node --env-file-if-exists=.env dist/server.js",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
+    "start:knowledge": "node dist/knowledge-job.js --production",
     "knowledge:ingest": "node --env-file-if-exists=.env --import tsx src/knowledge/command.ts"
   },
   "dependencies": {
@@ -29,6 +30,6 @@
     "supertest": "^7.1.4",
     "tsup": "^8.5.1",
     "tsx": "^4.20.6",
-    "vitest": "^3.2.4"
+    "vitest": "^5.1.2"
   }
 }

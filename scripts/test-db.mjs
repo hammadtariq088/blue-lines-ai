@@ -9,7 +9,7 @@ if (!connectionString) {
 }
 
 const files = ['tenant_isolation.sql', 'private_chat.sql', 'private_knowledge.sql', 'hybrid_retrieval.sql', 'ai_quota.sql',
-    'chatbot_builder.sql', 'widget_development.sql'];
+    'chatbot_builder.sql', 'widget_development.sql', 'production_runtime.sql'];
 const client = new pg.Client({ connectionString });
 
 async function checkQuotaLock() {
