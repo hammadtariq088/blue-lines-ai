@@ -89,15 +89,17 @@ describe('safe development ingestion diagnostics', () => {
     });
 
     it.each([
-        ['42702', sentinel, 400, 'RPC_SCHEMA', 'failed', ''],
-        ['54000', 'knowledge_budget_exhausted', 500, 'QUOTA_DENIED', 'budget', ' requested_tokens=44'],
-        ['54000', 'knowledge_chatbot_budget_exhausted', 500, 'QUOTA_CHATBOT_BUDGET', 'budget', ' requested_tokens=44'],
-        ['54000', 'knowledge_project_budget_exhausted', 500, 'QUOTA_PROJECT_BUDGET', 'budget', ' requested_tokens=44'],
-        ['54000', 'knowledge_both_budgets_exhausted', 500, 'QUOTA_BOTH_BUDGETS', 'budget', ' requested_tokens=44'],
-        ['54000', 'knowledge_embedding_rate_exhausted', 500, 'QUOTA_EMBEDDING_RATE', 'budget', ' requested_tokens=44'],
-    ] as const)('reports reservation failure %s / %s without requesting embeddings', async (code, message, status, diagnostic, reason, amount) => {
+        ['42702', sentinel, 400, 'RPC_SCHEMA', false, ''],
+        ['54000', 'knowledge_budget_exhausted', 500, 'QUOTA_DENIED', false, ' requested_tokens=44'],
+        ['54000', 'knowledge_chatbot_budget_exhausted', 500, 'QUOTA_CHATBOT_BUDGET', false, ' requested_tokens=44'],
+        ['54000', 'knowledge_project_budget_exhausted', 500, 'QUOTA_PROJECT_BUDGET', false, ' requested_tokens=44'],
+        ['54000', 'knowledge_both_budgets_exhausted', 500, 'QUOTA_BOTH_BUDGETS', false, ' requested_tokens=44'],
+        ['54000', 'knowledge_embedding_rate_exhausted', 500, 'QUOTA_EMBEDDING_RATE', true, ' requested_tokens=44'],
+    ] as const)('reports reservation failure %s / %s without requesting embeddings', async (code, message, status, diagnostic, retryable, amount) => {
         const fetch = vi.fn<typeof globalThis.fetch>()
             .mockResolvedValueOnce(Response.json(task))
+            .mockResolvedValueOnce(Response.json({}))
+            .mockResolvedValueOnce(Response.json({}))
             .mockResolvedValueOnce(Response.json({ code, message, details: sentinel, hint: sentinel }, { status }))
             .mockResolvedValueOnce(Response.json({}));
         vi.stubGlobal('fetch', fetch);
@@ -117,13 +119,17 @@ describe('safe development ingestion diagnostics', () => {
         const run = requests[0]?.body.run;
         expect(run).toEqual(expect.stringMatching(/^[0-9a-f-]{36}$/));
         expect(requests).toEqual([
-            { path: '/rest/v1/rpc/knowledge_work', body: { job: id, run, operation: 'claim', payload: {} } },
-            { path: '/rest/v1/rpc/knowledge_reserve', body: {
-                tenant: task.tenant, site: task.site, actor: task.actor, bot: task.bot, thread: null,
-                job: id, run, amount: 44, project_limit: quota.budget, mode: 'embedding',
+            { path: '/rest/v1/rpc/knowledge_work', body: { job: id, run, operation: 'claim', payload: { concurrency: 1, leaseSeconds: 60 } } },
+            { path: '/rest/v1/rpc/knowledge_work', body: { job: id, run, operation: 'progress', payload: { stage: 'chunking' } } },
+            { path: '/rest/v1/rpc/knowledge_work', body: {
+                job: id, run, operation: 'progress', payload: { stage: 'embedding', chunksPlanned: 1 },
+            } },
+            { path: '/rest/v1/rpc/knowledge_reserve_batch', body: {
+                tenant: task.tenant, site: task.site, actor: task.actor, bot: task.bot,
+                job: id, run, amount: 44, project_limit: quota.budget, batch: 0,
             } },
             { path: '/rest/v1/rpc/knowledge_work', body: {
-                job: id, run, operation: 'fail', payload: { reason },
+                job: id, run, operation: 'fail', payload: { retryable, message: expect.any(String) },
             } },
         ]);
     });
@@ -154,12 +160,17 @@ describe('safe development ingestion diagnostics', () => {
         const run = processKnowledgeJob(id, { rpc, download: vi.fn() }, { embed: vi.fn() },
             { ...options, crawlContact: 'fixture@example.invalid' }, signal(), fetchSite);
         const result = expect(run).rejects.toMatchObject({ stage: 'job-lease', code: 'JOB_LEASE_LOST' });
-        await vi.advanceTimersByTimeAsync(2001);
+        await vi.advanceTimersByTimeAsync(5001);
         await result;
     });
 
     it('reports secondary persistence failures without replacing the primary error', async () => {
-        const rpc = vi.fn().mockResolvedValueOnce(task).mockRejectedValueOnce(rpcError('23514')).mockRejectedValueOnce(rpcError('42501'));
+        const rpc = vi.fn(async (_name, { operation }) => {
+            if (operation === 'claim') return task;
+            if (operation === 'commit') throw rpcError('23514');
+            if (operation === 'fail') throw rpcError('42501');
+            return {};
+        });
         const report = vi.fn();
         await expect(processKnowledgeJob(id, { rpc, download: vi.fn() }, { embed: vi.fn().mockResolvedValue([[1]]) },
             { ...options, report }, signal())).rejects.toMatchObject({ stage: 'persist', code: 'INDEX_PERSISTENCE', upstream: '23514' });

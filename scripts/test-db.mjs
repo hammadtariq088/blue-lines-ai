@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import pg from 'pg';
+import { checkKnowledgeWorker } from './test-knowledge-worker.mjs';
 
 const connectionString = process.env.TEST_DATABASE_URL;
 if (!connectionString) {
@@ -60,7 +61,8 @@ try {
         await client.query(await readFile(new URL('../supabase/tests/' + file, import.meta.url), 'utf8'));
     }
     await checkQuotaLock();
-    console.info('Database isolation and quota tests passed (fixtures rolled back).');
+    await checkKnowledgeWorker(client, connectionString);
+    console.info('Database isolation, quota and concurrent knowledge worker tests passed (fixtures cleaned up).');
 } catch {
     console.error('Database tests failed. Check database configuration and run the SQL locally for details.');
     process.exitCode = 1;

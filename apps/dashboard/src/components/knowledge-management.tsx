@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import Link from 'next/link';
 import { BookOpen, FileText, Plus, RefreshCw } from 'lucide-react';
+import type { KnowledgeJobStatus } from '@blue-lines/shared';
 import { api } from '@/lib/api';
 import { Button } from './ui/button';
 import { Input } from './ui/input';
@@ -14,14 +15,51 @@ type SourceType = keyof typeof types;
 type Source = {
     id: string; title: string; source_type: SourceType; status: string; chatbot_id: string;
     job_id: string | null; file_ready: boolean; failure: string | null; location: string | null;
+    job: KnowledgeJobStatus | null; indexed_pages: number; indexed_chunks: number;
 };
 type Editor = { id?: string; title: string; bot: string; type: SourceType; text?: string; location?: string };
-type Directory = { sources: Source[]; capabilities: { ingestion: boolean; crawl: boolean } };
+type Directory = { sources: Source[]; capabilities: { ingestion: boolean; crawl: boolean; automatic: boolean } };
 type Bot = { id: string; name: string };
 const errorText = (error: unknown) => error instanceof Error ? error.message : 'Knowledge sources could not be updated.';
 
 function isFile(type: SourceType) { return type === 'pdf' || type === 'txt'; }
 function isWebsite(type: SourceType) { return type === 'url' || type === 'sitemap'; }
+
+const stageLabels = {
+    crawling: 'Crawling', extracting: 'Extracting', chunking: 'Chunking',
+    embedding: 'Generating embeddings', indexing: 'Indexing',
+};
+function activeJob(source: Source) {
+    return source.job?.state === 'pending' || source.job?.state === 'processing';
+}
+function statusLabel(source: Source) {
+    const state = source.job?.state ?? source.status;
+    if (source.job_id && !source.job && (state === 'pending' || state === 'processing')) return 'Failed';
+    if (state === 'pending') return source.job_id ? 'Queued' : 'Not indexed';
+    if (state === 'processing') return source.job?.stage ? stageLabels[source.job.stage] : 'Indexing';
+    if (state === 'cancelled' || source.failure === 'Cancelled') return 'Cancelled';
+    return state === 'ready' ? 'Ready' : 'Failed';
+}
+
+function SourceProgress({ source }: { source: Source }) {
+    const { job } = source;
+    const timestamps = job ? [
+        ['Queued', job.queued_at], ['Started', job.started_at], ['Last heartbeat', activeJob(source) ? job.heartbeat_at : null],
+        ['Next attempt', job.next_attempt_at], ['Finished', job.finished_at],
+    ] : [];
+    return <dl className="mt-3 grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-xs text-muted-foreground">
+        {isWebsite(source.source_type) && <><dt>Indexed pages</dt><dd>{source.indexed_pages}</dd></>}
+        <dt>Indexed chunks</dt><dd>{source.indexed_chunks}</dd>
+        {job && job.attempts > 0 && <>
+            <dt>Attempts started</dt><dd>{job.attempts}</dd>
+            {isWebsite(source.source_type) && <><dt>Pages extracted</dt><dd>{job.pages_extracted}</dd></>}
+            {job.chunks_planned > 0 && <><dt>Chunks embedded this attempt</dt><dd>{job.chunks_embedded} of {job.chunks_planned}</dd></>}
+        </>}
+        {timestamps.map(([label, value]) => value && <div key={label} className="contents">
+            <dt>{label}</dt><dd><time dateTime={value}>{new Date(value).toLocaleString()}</time></dd>
+        </div>)}
+    </dl>;
+}
 
 function SourceEditor({ editor, bots, busy, save, cancel }: {
     editor: Editor; bots: Bot[]; busy: boolean;
@@ -68,6 +106,7 @@ function Sources({ base }: { base: string }) {
     const [editor, setEditor] = useState<Editor>();
     const [deleting, setDeleting] = useState<Source>();
     const [error, setError] = useState('');
+    const [refreshError, setRefreshError] = useState('');
     const [notice, setNotice] = useState('');
     const [busy, setBusy] = useState(false);
     const load = useCallback(async (signal?: AbortSignal) => {
@@ -80,10 +119,29 @@ function Sources({ base }: { base: string }) {
         return () => controller.abort();
     }, [load]);
 
+    const hasActiveJob = directory?.sources.some(activeJob) ?? false;
+    useEffect(() => {
+        if (!hasActiveJob || busy) return;
+        const controller = new AbortController();
+        let timer: ReturnType<typeof setTimeout>;
+        async function refresh() {
+            try {
+                const data = await api<Directory>(base, { signal: controller.signal });
+                if (!controller.signal.aborted) { setDirectory(data); setRefreshError(''); }
+                if (!data.sources.some(activeJob)) return;
+            } catch {
+                if (!controller.signal.aborted) setRefreshError('Could not refresh job status. Retrying in a few seconds.');
+            }
+            if (!controller.signal.aborted) timer = setTimeout(refresh, 4000);
+        }
+        timer = setTimeout(refresh, 4000);
+        return () => { controller.abort(); clearTimeout(timer); };
+    }, [base, hasActiveJob, busy]);
+
     async function action(work: () => Promise<void>) {
         if (busy) return;
         setBusy(true); setError(''); setNotice('');
-        try { await work(); await load(); }
+        try { await work(); await load(); setRefreshError(''); }
         catch (e) { setError(errorText(e)); }
         finally { setBusy(false); }
     }
@@ -116,6 +174,7 @@ function Sources({ base }: { base: string }) {
         </div>
         {!directory.capabilities.ingestion && <p className="mb-4 text-sm text-muted-foreground">Private indexing is disabled. You can save sources for later.</p>}
         {error && <div className="mb-4"><LoadError message={error}/></div>}
+        {refreshError && <p role="status" className="mb-4 text-sm">{refreshError}</p>}
         {notice && <p role="status" className="mb-4 break-words text-sm">{notice}</p>}
         {editor && <SourceEditor key={editor.id ?? 'new'} editor={editor} save={save} busy={busy} bots={bots} cancel={() => setEditor(undefined)}/>}
         {deleting && <section className={`${panel} mb-5 space-y-3 p-5`} aria-labelledby="delete-knowledge-title">
@@ -130,24 +189,34 @@ function Sources({ base }: { base: string }) {
             action={!bots.length && <Button asChild variant="outline"><Link href="/chatbots">Go to Chatbots</Link></Button>}/></div> :
             <div className="grid gap-4 lg:grid-cols-2">
                 {directory.sources.map(source => {
-                    const inProgress = Boolean(source.job_id && ['pending', 'processing'].includes(source.status));
+                    const inProgress = activeJob(source);
+                    const label = statusLabel(source);
+                    const missingJob = source.job_id && !source.job && ['pending', 'processing'].includes(source.status);
                     return <article key={source.id} className={`${panel} min-w-0 p-5`}>
                         <div className="flex items-start justify-between gap-3"><h2 className="break-words font-semibold"><FileText size={16} className="mr-2 inline text-primary"/>{source.title}</h2>
-                            <span className="rounded-full bg-muted px-2 py-1 text-xs font-semibold capitalize">{source.status}</span></div>
+                            <span className="rounded-full bg-muted px-2 py-1 text-xs font-semibold">{label}</span></div>
                         <p className="mt-2 text-sm text-muted-foreground">{types[source.source_type]} · {bots.find(bot => bot.id === source.chatbot_id)?.name ?? 'Chatbot unavailable'}</p>
                         {source.location && <p className="mt-1 break-all text-xs text-muted-foreground">{source.location}</p>}
-                        {source.failure && <p className="mt-2 text-sm">{source.failure}</p>}
+                        <SourceProgress source={source}/>
+                        {missingJob && <p className="mt-2 text-sm">The previous job is unavailable. Queue indexing again.</p>}
+                        {source.failure && label !== 'Cancelled' && <p className="mt-2 text-sm">{source.failure}</p>}
+                        {inProgress && source.job?.automatic === false && <p className="mt-2 text-sm">An operator must run this job manually.</p>}
                         {isFile(source.source_type) && !source.file_ready && <p className="mt-2 text-sm">Upload incomplete. Delete this entry and upload again.</p>}
                         {inProgress && <p className="mt-2 break-all text-xs text-muted-foreground">Job ID <code>{source.job_id}</code></p>}
                         <div className="mt-4 flex flex-wrap gap-2">
                             {inProgress ? <Button variant="outline" disabled={busy} onClick={() => void action(async () => {
-                                await api(`${base}/${source.id}/cancel`, { method: 'POST' });
+                                await api(`${base}/${source.id}/cancel`, { method: 'POST', body: JSON.stringify({ jobId: source.job_id }) });
                             })}>Cancel job</Button> : <Button variant="outline"
                                 disabled={busy || !directory.capabilities.ingestion || (isWebsite(source.source_type) && !directory.capabilities.crawl) || (isFile(source.source_type) && !source.file_ready)}
                                 onClick={() => void action(async () => {
-                                    const result = await api<{ jobId: string }>(`${base}/${source.id}/jobs`, { method: 'POST' });
-                                    setNotice(`Queued job ${result.jobId}. Give this ID to the operator of the approved ingestion job.`);
-                                })}>{source.status === 'ready' ? 'Re-index' : source.status === 'failed' ? 'Retry' : 'Queue indexing'}</Button>}
+                                    const needsPermission = directory.capabilities.automatic && isWebsite(source.source_type);
+                                    if (needsPermission && !window.confirm('Confirm that you have permission to crawl and use this website’s public content.')) return;
+                                    const result = await api<{ jobId: string }>(`${base}/${source.id}/jobs`, {
+                                        method: 'POST', body: JSON.stringify(needsPermission ? { permission: true } : {}),
+                                    });
+                                    setNotice(directory.capabilities.automatic ? `Queued job ${result.jobId}.`
+                                        : `Queued job ${result.jobId}. Share this ID with the indexing operator.`);
+                                })}>{label === 'Ready' ? 'Re-index' : label === 'Failed' ? 'Retry' : 'Queue indexing'}</Button>}
                             <Button variant="ghost" disabled={busy} onClick={() => void action(async () => {
                                 setEditor(await api<Editor>(`${base}/${source.id}`));
                             })}>Edit</Button>

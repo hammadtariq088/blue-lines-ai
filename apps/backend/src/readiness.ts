@@ -10,7 +10,7 @@ export function databaseReadiness(env: Env) {
     });
     const db = client(env.SUPABASE_ANON_KEY);
     const features = runtimeFeatures(env);
-    const privileged = env.NODE_ENV === 'production' && (features.testChat || features.ingestion || features.widget)
+    const privileged = env.NODE_ENV === 'production' && (features.testChat || features.widget)
         ? client(features.rpcKey!) : undefined;
     let check: Promise<boolean> | undefined;
     let lastCheck = 0;

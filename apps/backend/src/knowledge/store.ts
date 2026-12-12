@@ -12,13 +12,14 @@ import { MAX_FILE_BYTES } from './content.js';
 const bucket = 'knowledge-documents';
 const storagePath = z.string().regex(/^[0-9a-f-]{36}\/[0-9a-f-]{36}\/[0-9a-f-]{36}\.(?:pdf|txt)$/i);
 export type KnowledgeScope = { tenant: string; site: string; actor: string };
-export type EmbedScope = KnowledgeScope & { bot: string; thread?: string; job?: string; run?: string; turn?: string };
+export type EmbedScope = KnowledgeScope & { bot: string; thread?: string; job?: string; run?: string; turn?: string; batch?: number };
 
 export function knowledgeRpcError(code: string) {
     switch (code) {
         case '42501': return new HttpError(403, 'Knowledge access denied');
         case 'P0002': return new HttpError(404, 'Knowledge item unavailable');
         case '55P03': return new HttpError(409, 'The job is already queued, running, or cancelled');
+        case '55000': return new HttpError(409, 'Automatic knowledge queueing or website crawling is disabled in Supabase. Contact the deployment operator.');
         case '54000': return new HttpError(429, 'Knowledge or token budget limit reached');
         case '22023': return new HttpError(400, 'Invalid knowledge source or chatbot configuration');
         default: return new HttpError(503, 'Knowledge data is unavailable');
@@ -116,6 +117,12 @@ export function meteredEmbeddings(
             return store.rpc('chat_test_reserve_context', {
                 tenant: scope.tenant, site: scope.site, actor: scope.actor, bot: scope.bot, thread: scope.thread,
                 turn: scope.turn, project_limit: options.budget, amount,
+            }, signal).catch(error => { throw diagnose('quota', error, amount); });
+        }
+        if (scope.job && scope.run && scope.batch !== undefined) {
+            return store.rpc('knowledge_reserve_batch', {
+                tenant: scope.tenant, site: scope.site, actor: scope.actor, bot: scope.bot,
+                job: scope.job, run: scope.run, batch: scope.batch, amount, project_limit: options.budget,
             }, signal).catch(error => { throw diagnose('quota', error, amount); });
         }
         return store.rpc('knowledge_reserve', {

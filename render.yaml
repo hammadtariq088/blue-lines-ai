@@ -1,0 +1,37 @@
+services:
+  - type: worker
+    name: blue-lines-knowledge-worker
+    runtime: docker
+    plan: starter
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    dockerCommand: node dist/knowledge-worker.js
+    autoDeployTrigger: 'off'
+    maxShutdownDelaySeconds: 50
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: PRODUCTION_KNOWLEDGE_WORKER_ENABLED
+        value: 'false'
+      - key: PRODUCTION_KNOWLEDGE_ENABLED
+        value: 'false'
+      - key: PRODUCTION_INGESTION_ENABLED
+        value: 'false'
+      - key: PRODUCTION_CRAWL_ENABLED
+        value: 'false'
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_ANON_KEY
+        sync: false
+      - key: SUPABASE_PRODUCTION_RPC_KEY
+        sync: false
+      - key: CORS_ORIGINS
+        sync: false
+      - key: OPENAI_API_KEY
+        sync: false
+      - key: OPENAI_EMBEDDING_MODEL
+        sync: false
+      - key: OPENAI_EMBEDDING_USD_PER_MILLION
+        sync: false
+      - key: OPENAI_DAILY_TOKEN_BUDGET
+        sync: false

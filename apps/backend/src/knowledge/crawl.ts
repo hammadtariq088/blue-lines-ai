@@ -200,6 +200,7 @@ export type KnowledgeText = { title: string; text: string; url?: string };
 export async function crawl(
     websiteUrl: string, location: string, sitemap: boolean, contact: string, maxPages: number, signal: AbortSignal,
     fetchFactory = safeFetcher,
+    report?: (stage: 'crawling' | 'extracting', pagesExtracted: number) => Promise<unknown>,
 ): Promise<KnowledgeText[]> {
     const host = new URL(websiteUrl).hostname;
     const start = approvedUrl(location, host);
@@ -250,6 +251,7 @@ export async function crawl(
         for (const link of result.urls) enqueue(link, res.url, result.index ? sitemapQueue : documentQueue);
     }
     const documents: KnowledgeText[] = [];
+    const extractedUrls = new Set<string>();
     for (let i = 0; documentQueue.length && i < maxPages; i++) {
         const url = documentQueue.shift()!;
         if (seen.has(url.href)) continue;
@@ -259,14 +261,20 @@ export async function crawl(
         }
         seen.add(url.href);
         await delay(wait, undefined, { signal });
+        await report?.('crawling', extractedUrls.size);
         const res = await fetch(url, signal, policy.allows, wait);
         if (!allowedContent(res, ['text/html'])) continue;
+        await report?.('extracting', extractedUrls.size);
         const document = extractHtml(res.body);
         if (document.restricted) {
             note(new KnowledgeDiagnostic('crawl', 'CRAWL_ROBOTS_DENIED'));
             continue;
         }
-        if (document.text) documents.push({ title: document.title || res.url.pathname, text: document.text, url: res.url.href });
+        if (document.text) {
+            documents.push({ title: document.title || res.url.pathname, text: document.text, url: res.url.href });
+            extractedUrls.add(res.url.href);
+            await report?.('extracting', extractedUrls.size);
+        }
         if (!sitemap) for (const link of document.links) enqueue(link, res.url, documentQueue);
     }
     if (!documents.length) throw skipped ?? new KnowledgeDiagnostic('crawl', 'CRAWL_NO_CONTENT');

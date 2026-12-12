@@ -20,7 +20,7 @@ const liveWidget = features.widget && (production || env.WIDGET_DEV_LIVE === 'tr
 const openAI = features.testChat || liveWidget ? createOpenAIClient(env) : undefined;
 const provider = openAI ? createOpenAIProvider(env, openAI) : undefined;
 const model = env.OPENAI_EMBEDDING_MODEL!;
-const knowledge = features.knowledge && (!production || features.rag || features.ingestion) ? createKnowledgeStore(env) : undefined;
+const knowledge = features.knowledge && (!production || features.rag) ? createKnowledgeStore(env) : undefined;
 const embed = features.rag && openAI ? embeddingProvider(openAI, model) : undefined;
 let retrieval;
 if (embed && knowledge) {

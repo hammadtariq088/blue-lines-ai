@@ -1,6 +1,13 @@
 import { z } from 'zod';
 
 export const knowledgeEnv = z.object({
+    PRODUCTION_KNOWLEDGE_WORKER_ENABLED: z.enum(['true', 'false']).optional(),
+    KNOWLEDGE_WORKER_POLL_MS: z.coerce.number().int().min(1000).max(60000).optional(),
+    KNOWLEDGE_WORKER_CONCURRENCY: z.coerce.number().int().min(1).max(8).optional(),
+    KNOWLEDGE_WORKER_LEASE_SECONDS: z.coerce.number().int().min(15).max(180).optional(),
+    KNOWLEDGE_WORKER_HEARTBEAT_MS: z.coerce.number().int().min(1000).max(30000).optional(),
+    KNOWLEDGE_WORKER_MAX_ATTEMPTS: z.coerce.number().int().min(1).max(5).optional(),
+    KNOWLEDGE_WORKER_DRAIN_LIMIT: z.coerce.number().int().min(1).max(20).optional(),
     KNOWLEDGE_ENABLED: z.enum(['true', 'false']).optional(),
     KNOWLEDGE_INGESTION_ENABLED: z.enum(['true', 'false']).optional(),
     KNOWLEDGE_RAG_ENABLED: z.enum(['true', 'false']).optional(),
@@ -19,6 +26,9 @@ export function checkKnowledgeEnv(
     ctx: z.RefinementCtx,
 ) {
     const issue = (key: string, message: string) => ctx.addIssue({ code: 'custom', path: [key], message });
+    if ((env.KNOWLEDGE_WORKER_HEARTBEAT_MS ?? 5000) * 3 > (env.KNOWLEDGE_WORKER_LEASE_SECONDS ?? 60) * 1000) {
+        issue('KNOWLEDGE_WORKER_HEARTBEAT_MS', 'Must be at most one third of the lease duration');
+    }
     if (env.KNOWLEDGE_ENABLED === 'true' && (env.NODE_ENV !== 'development' || !env.SUPABASE_CHAT_RPC_SERVICE_KEY)) {
         issue('KNOWLEDGE_ENABLED', 'Requires development mode and a development chat RPC key');
     }

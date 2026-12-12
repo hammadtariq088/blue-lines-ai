@@ -1,6 +1,6 @@
 # Deploy Blue Lines AI on Vercel and Render
 
-The dashboard runs on Vercel, the Express API and approved ingestion jobs run on Render, and Supabase provides Auth, Postgres, Storage and pgvector. Apply changes to a disposable staging project first. Keep automatic production deploys off until the rollout is approved.
+The dashboard runs on Vercel, the Express API and the knowledge worker run as separate Render services, and Supabase provides Auth, Postgres, Storage and pgvector. Apply changes to a disposable staging project first. Keep automatic production deploys off until the rollout is approved.
 
 ## Render web service
 
@@ -14,7 +14,7 @@ The dashboard runs on Vercel, the Express API and approved ingestion jobs run on
 | Health Check Path | `/ready` |
 | Maximum shutdown delay | 50 seconds (Render `maxShutdownDelaySeconds`) |
 
-The production API binds to `0.0.0.0:$PORT`. The development server binds to `127.0.0.1`. `GET /health` checks process liveness. `GET /ready` verifies that PostgREST can reach the installed production schema with the public key. When a privileged chat or ingestion feature is active, it also checks the server-side RPC key. Probes use short timeouts and cache the result for five seconds. They use neither the chat nor the embeddings endpoint. [Render web services](https://render.com/docs/web-services) · [Health checks](https://render.com/docs/health-checks) · [Shutdown behavior](https://render.com/docs/deploys)
+The production API binds to `0.0.0.0:$PORT`. The development server binds to `127.0.0.1`. `GET /health` checks process liveness. `GET /ready` verifies that PostgREST can reach the installed production schema with the public key. When a privileged chat runtime is active, it also checks the server-side RPC key. Probes use short timeouts and cache the result for five seconds. They use neither the chat nor the embeddings endpoint. [Render web services](https://render.com/docs/web-services) · [Health checks](https://render.com/docs/health-checks) · [Shutdown behavior](https://render.com/docs/deploys)
 
 Copy the values in [render.env.example](../apps/backend/render.env.example) into Render's Environment settings. Replace the project ref, public key and dashboard origin. Use the value Render assigns for `PORT` or set it to `10000`. Set `NODE_ENV=production` and `NODE_VERSION=24.23.0`. Keep the following legacy switches at `false` to resolve the reported startup error.
 
@@ -41,7 +41,7 @@ Set the three variables in [vercel.env.example](../apps/dashboard/vercel.env.exa
 
 ## Supabase migrations
 
-Review the deployed migration history and snapshot the database before the approved migration window. For an existing project already through `202612010007_widget_connection_status.sql`, the required addition is [202612050001_production_runtime.sql](../supabase/migrations/202612050001_production_runtime.sql). It adds the readiness probe, caller-scoped knowledge and test-conversation operations, and an insert-only Storage policy restricted to existing attachment sources. On a fresh Supabase project, apply every file in [supabase/migrations](../supabase/migrations) in timestamp order. Preserve deployed migration history and existing business records. Keep seeds and regression fixtures out of production.
+Review the deployed migration history and snapshot the database before the approved migration window. Apply [202612100001_knowledge_worker.sql](../supabase/migrations/202612100001_knowledge_worker.sql) after the production runtime migration. It adds caller-scoped queueing and progress, the worker lease and retry operations, and atomic batch reservations. The migration starts with automatic queueing disabled and leaves existing jobs manual-only. On a fresh Supabase project, apply every file in [supabase/migrations](../supabase/migrations) in timestamp order. Preserve deployed migration history and existing business records. Keep seeds and regression fixtures out of production.
 
 First verify with a disposable Supabase stack from the repository root using `supabase start`, `supabase db reset --local --no-seed`, and `TEST_DATABASE_URL=<disposable-connection-string> npm run test:db`. Before the approved hosted migration, use `supabase migration list` and `supabase db push --dry-run` against the explicitly confirmed project. Have the release operator apply the reviewed migrations separately. Leave Render's pre-deploy migration hook empty.
 
@@ -50,26 +50,100 @@ First verify with a disposable Supabase stack from the repository root using `su
 1. Start with every `PRODUCTION_*_ENABLED` flag set to `false`. Verify `/health` and `/ready` return 200, an unauthenticated request to `/api/organizations` returns 401, and the widget routes are absent. Verify dashboard sign-in, exact CORS and denial between tenants.
 2. Set `PRODUCTION_CHATBOT_MANAGEMENT_ENABLED=true` to enable the authenticated builder. Set `PRODUCTION_KNOWLEDGE_ENABLED=true` to manage sources and upload attachments. Neither operation requires an OpenAI key. Test attachment upload in staging, including rejection for a user from a different organization.
 3. Set `PRODUCTION_CHAT_TESTING_ENABLED=true` to enable authenticated, owner/admin-only conversations against saved chatbot drafts. Configure `SUPABASE_PRODUCTION_RPC_KEY`, `OPENAI_API_KEY`, `OPENAI_CHAT_MODEL`, `OPENAI_MAX_OUTPUT_TOKENS=512`, `OPENAI_DAILY_TOKEN_BUDGET=200000`, `OPENAI_INPUT_USD_PER_MILLION`, and `OPENAI_OUTPUT_USD_PER_MILLION`. Use an approved Responses API model and its current standard token prices in USD per million. Tune the output limit and budget under the approved spend policy. [OpenAI pricing](https://developers.openai.com/api/docs/pricing)
-4. Set `PRODUCTION_INGESTION_ENABLED=true` to allow administrators to queue approved knowledge. Set `OPENAI_EMBEDDING_MODEL=text-embedding-3-small` and `OPENAI_EMBEDDING_USD_PER_MILLION=0.02` for that model's standard price, along with the OpenAI project key, production RPC key and shared daily budget. Keep the embedding model and global token budget consistent across the API and job runtimes. Reindex selected sources before switching models. For authorized website sources also set `PRODUCTION_CRAWL_ENABLED=true`, `KNOWLEDGE_CRAWL_CONTACT` to the operator's contact email, and start with `KNOWLEDGE_CRAWL_MAX_PAGES=4`. Crawl bounds, same-site URL checks, public address checks and robots enforcement apply per job. [Embedding model pricing](https://developers.openai.com/api/docs/models/text-embedding-3-small)
+4. Follow the knowledge worker rollout below to enable queueing and processing. Keep the embedding model and global token budget consistent across every runtime that uses OpenAI. Reindex selected sources before switching models. [Embedding model pricing](https://developers.openai.com/api/docs/models/text-embedding-3-small)
 5. Set `PRODUCTION_HYBRID_RAG_ENABLED=true` with knowledge management and at least one chat runtime. Supply the embedding model and rate and start with `KNOWLEDGE_MIN_SIMILARITY=0.72`. Without hybrid retrieval, the private test route replies to supported greetings and gives a fallback for questions that need knowledge.
 6. For public launch, choose the Ready sources assigned to the chatbot, add the exact approved hostnames in **Chatbots → Deployment**, save and publish. Populate `PRODUCTION_WIDGET_ORIGINS` with the corresponding exact HTTPS origins, without paths, wildcards or custom ports. Generate `PRODUCTION_WIDGET_SIGNING_KEY` using `openssl rand -hex 32` and set `PRODUCTION_WIDGET_ENABLED=true` alongside hybrid retrieval and the chat and embedding settings above. Set `WIDGET_ASSET_DIR=../widget/dist` if overriding the default. The live runtime checks the published chatbot and configured host on session creation. Republishing or disabling a chatbot invalidates its earlier sessions. Signed visitor tokens expire after 15 minutes and are bound to the exact origin, tenant, website, chatbot and session.
 7. Confirm that unapproved origins and unpublished chatbots fail, a visitor token cannot read dashboard routes, and two visitors get independent histories. Check the versioned asset for the approved origin's CORS header and the pinned digest. Exercise SSE using a greeting, which uses a local reply. Inspect that the request gets `text/event-stream` and receives `ready`, `delta` and `done` events. Run paid staging calls only under separate approval.
 
 Authenticated management and attachment writes use the verified caller's Supabase JWT and tenant checks. The production switches gate the Express routes. After migration, Supabase continues to enforce its own authenticated RPC and Storage grants. The server-only RPC key powers trusted reservation, retrieval, settlement, visitor and worker operations where the browser must never control the budget or usage report. Dashboard and visitor chat use the same quota ledger. The public runtime selects published knowledge exclusively. Allowed origins constrain browsers and do not prove a visitor's identity. The database rate limits and budget also apply to requests from non-browser clients. Schedule `select public.widget_prune();` with trusted SQL administration after reviewing the visitor retention policy.
 
-## Approved ingestion jobs
+## Render knowledge worker
 
-The web process only queues jobs. A release operator runs one explicit job UUID at a time and verifies permission to crawl the selected website before approving a URL or sitemap job. Use a Render one-off job based on the approved build. For a native Render build, verify the toolchain on that image first.
+The Express API writes an approved queue entry using the administrator's Supabase session. The background worker claims jobs through service-only RPCs. It binds no HTTP port. The [Render Blueprint](../render.yaml) defines only the worker, so the existing Render API and its start command stay separate. Render provisions a billable service when you apply the Blueprint. Review the service and region before applying it. Automatic deploys and processing start disabled. The Blueprint declares disabled flag values, so account for those values on future Blueprint syncs. [Render Blueprint reference](https://render.com/docs/blueprint-spec) · [Render service types](https://render.com/docs/service-types)
+
+| Setting | Value |
+| --- | --- |
+| Service | Background Worker, Docker runtime |
+| Root directory and Docker context | Repository root |
+| Build | Render builds `./Dockerfile` with context `.`. The local equivalent is `docker build --file Dockerfile --tag blue-lines-knowledge-worker .` |
+| Build commands in Dockerfile | `npm ci --include=dev` then `npm run build -w @blue-lines/backend && npm run build -w @blue-lines/widget` |
+| Docker Command | `node dist/knowledge-worker.js` from `/app/apps/backend` |
+| Shutdown delay | 50 seconds |
+| Instance count | Start with one instance |
+
+The Dockerfile pins Node.js, installs `poppler-utils` and `util-linux`, and runs the worker as an unprivileged user. The image build and worker startup both invoke Poppler under `prlimit`. The second command below verifies the toolchain without connecting to Supabase or OpenAI.
 
 ```bash
-/usr/bin/prlimit --version
-/usr/bin/prlimit --as=201326592 --cpu=5 -- /usr/bin/pdftotext -v
-cd apps/backend && exec node dist/knowledge-job.js --production JOB_UUID
+docker build --file Dockerfile --tag blue-lines-knowledge-worker .
+docker run --rm blue-lines-knowledge-worker /usr/bin/prlimit --as=201326592 --cpu=5 -- /usr/bin/pdftotext -v
 ```
 
-The job checks its production configuration, document tools and vector dimensions before claiming the UUID. It stops after one job, using the existing lease, cancellation checks, deadline, shared quota and source-scoped commit. If interrupted, check job state before requeueing. An expired processing lease can be replaced by requeueing the source through the dashboard. Avoid automatically resubmitting the same job. Use the same command with `--cleanup` in place of the UUID as a separate approved job to drain up to 20 queued Storage deletions. Cleanup requires production knowledge management and the RPC key. [Render one-off jobs](https://render.com/docs/one-off-jobs)
+### Worker environment
 
-If the native runtime lacks Poppler or prlimit, select Render's Docker runtime and use the root [Dockerfile](../Dockerfile). Its web command is `node dist/server.js`. For a one-off job on the same Docker artifact, use `node dist/knowledge-job.js --production JOB_UUID` from the image's working directory. The image verifies Poppler under prlimit during the build and runs the service as a non-root user. No continuous polling process is required.
+| Variable | Required value |
+| --- | --- |
+| `NODE_ENV` | `production` |
+| `PRODUCTION_KNOWLEDGE_WORKER_ENABLED` | `true` after approval |
+| `PRODUCTION_KNOWLEDGE_ENABLED`, `PRODUCTION_INGESTION_ENABLED` | `true` after approval |
+| `SUPABASE_URL`, `SUPABASE_ANON_KEY` | HTTPS project URL and its publishable or anon key |
+| `SUPABASE_PRODUCTION_RPC_KEY` | Server-only Supabase secret or service-role key from the same project |
+| `CORS_ORIGINS` | Exact dashboard HTTPS origin, required by shared environment validation |
+| `OPENAI_API_KEY` | Approved server-only OpenAI project key |
+| `OPENAI_EMBEDDING_MODEL` | Approved model supporting 1536 dimensions, for example `text-embedding-3-small` |
+| `OPENAI_EMBEDDING_USD_PER_MILLION` | The approved model's USD rate per million tokens |
+| `OPENAI_DAILY_TOKEN_BUDGET` | Approved shared project token cap, consistent across worker and chat runtimes |
+| `PRODUCTION_CRAWL_ENABLED`, `KNOWLEDGE_CRAWL_CONTACT` | Set the flag to `true` and supply the operator's contact email only for approved crawling |
+
+Set the dashboard URL and project settings in Render, and store the Supabase secret and OpenAI key in server-only environment settings. On the API web service, queueing itself requires `PRODUCTION_KNOWLEDGE_ENABLED=true` and `PRODUCTION_INGESTION_ENABLED=true`. Set `PRODUCTION_CRAWL_ENABLED=true` and the contact there as well to expose website queueing. Chat and retrieval keep their own feature and credential requirements.
+
+| Optional worker variable | Default | Range or behavior |
+| --- | --- | --- |
+| `KNOWLEDGE_WORKER_POLL_MS` | `5000` | 1000–60000 ms between idle or failed polls |
+| `KNOWLEDGE_WORKER_CONCURRENCY` | `1` | 1–8. Use the same value for every worker, cron and manual CLI sharing the database. PostgreSQL enforces the active lease count at claim time. |
+| `KNOWLEDGE_WORKER_LEASE_SECONDS` | `60` | 15–180 seconds |
+| `KNOWLEDGE_WORKER_HEARTBEAT_MS` | `5000` | 1000–30000 ms and at most one third of the lease |
+| `KNOWLEDGE_WORKER_MAX_ATTEMPTS` | `3` | 1–5, including the initial attempt. The first claim records the job's limit. |
+| `KNOWLEDGE_WORKER_DRAIN_LIMIT` | `4` | 1–20 claim attempts per scheduled run |
+| `KNOWLEDGE_CRAWL_MAX_PAGES` | `4` | 1–12 pages under the existing crawl rules |
+| `KNOWLEDGE_CHUNK_SIZE`, `KNOWLEDGE_CHUNK_OVERLAP` | `1000`, `120` | Set consistently across worker modes |
+| `KNOWLEDGE_PDFTOTEXT` | `/usr/bin/pdftotext` | Absolute executable path |
+
+### Activate queueing
+
+1. Apply the approved migration in Supabase, then deploy the API and dashboard in that order with ingestion disabled. Deploy the worker with its gate off.
+2. After the rollout is authorized, run the following with trusted SQL administration on the confirmed project. Use `crawl_enabled=false` for an attachments and text-only rollout. This gate also applies to direct authenticated Supabase RPC calls.
+
+   ```sql
+   update private.knowledge_queue_settings
+   set enabled=true, crawl_enabled=true
+   where singleton;
+   ```
+
+3. Enable the corresponding feature flags on the API and worker. Check the worker logs for its startup or configuration diagnostic. The worker checks Poppler and vector dimensions at startup. Verify worker startup and idle polling in staging. Queue a new staging source for a live end-to-end check after separate spend approval.
+4. Open **Knowledge Base**. An organization owner or administrator queues a source and confirms crawl permission for a URL or sitemap. The dashboard refreshes active jobs every four seconds and shows the current stage, timing, and measured counts. A crawl job remains queued when the worker's crawl gate is off. Check the API, database and worker crawl flags together.
+
+Jobs queued before the migration, including `40df835f-10f0-46cf-a209-3d7159793082`, remain manual-only. After explicit approval, the operator can run that exact UUID through the manual CLI, or an administrator can cancel it and queue a fresh approved job in the dashboard. That fresh job becomes eligible for automatic processing.
+
+The worker uses a two-minute attempt deadline. It renews leases and checks scope while it runs. After a transient pre-embedding failure or lease expiry, retries become available after 30, 60, 120 and 240 seconds as applicable. Once any embedding hold exists, automatic retries stop to avoid replaying a request after an ambiguous outcome. Verified usage settles against that hold and unknown usage keeps its conservative charge. Review the usage ledger before queueing a fresh job in that case. Cancellation fences future reservations and publication. Work already sent to OpenAI can still incur usage. The task atomically replaces the index after extraction and embedding, and unchanged indexed sources can reuse vectors. Website requests retain the same-host HTTPS, DNS pinning, robots and crawl limits.
+
+### Scheduled alternative
+
+For a small queue, use a Render Docker Cron Job with the same Dockerfile and environment and Docker Command `node dist/knowledge-worker.js --once`. For example, use schedule `*/10 * * * *` in UTC. Each run drains the available queue up to its configured limit and exits. The next run picks up eligible retries and remaining jobs. Run either the continuous worker or the cron service for routine processing. Render bills cron compute by active runtime and documents a monthly minimum. [Render Cron Jobs](https://render.com/docs/cronjobs)
+
+### Manual fallback
+
+With the worker environment loaded, run the following from the repository root using the approved job UUID. The manual command works with the automatic worker flag off. It uses the same lease, document pipeline, crawl flags and quotas.
+
+```bash
+npm ci --include=dev
+npm run build -w @blue-lines/backend
+/usr/bin/prlimit --version
+/usr/bin/prlimit --as=201326592 --cpu=5 -- /usr/bin/pdftotext -v
+cd apps/backend
+node dist/knowledge-job.js --production JOB_UUID
+```
+
+For a Render one-off job based on the worker's Docker build, use `node dist/knowledge-job.js --production JOB_UUID` as its start command. To drain up to 20 queued Storage deletions, run `node dist/knowledge-job.js --production --cleanup` separately. [Render one-off jobs](https://render.com/docs/one-off-jobs)
 
 ## WordPress
 
@@ -80,7 +154,7 @@ If the native runtime lacks Poppler or prlimit, select Render's Docker runtime a
 
 ## Rollback
 
-1. Disable the affected production flag and dependent flags in Render. For a widget incident, disable the affected bot or switch off `PRODUCTION_WIDGET_ENABLED`, deactivate the WordPress embed if needed, and purge page caches. Stop submitting ingestion jobs and explicitly cancel any active Render one-off jobs. Jobs already running retain their launch configuration.
+1. Disable the affected production flag and dependent flags in Render. For a widget incident, disable the affected bot or switch off `PRODUCTION_WIDGET_ENABLED`, deactivate the WordPress embed if needed, and purge page caches. Set both private queue settings to `false` with trusted SQL, suspend the worker or cron service, cancel active indexing jobs in the dashboard, and stop any active Render one-off runs. Inspect the job status and usage ledger before resuming.
 2. Restore the last approved Render and Vercel builds and corresponding environment snapshots. Verify health, sign-in, disabled routes, tenant access and kept data. Restore the plugin and backend asset version together if a future release changes the integrity pin.
 3. Leave the additive migration in place for application rollback. If the database change itself must be withdrawn, have SQL administration prepare and review a new migration restoring the old attachment policies and revoking the new RPCs after dependent applications have stopped. Avoid restoring a database snapshot over newer tenant data as part of a routine rollback.
 

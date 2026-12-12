@@ -11,14 +11,14 @@ const messages = {
     DEVELOPMENT_REQUIRED: 'Run this command only with NODE_ENV=development and a designated development project.',
     KNOWLEDGE_DISABLED: 'Configure the development RPC key and set KNOWLEDGE_ENABLED=true.',
     INGESTION_DISABLED: 'Enable KNOWLEDGE_INGESTION_ENABLED only on the approved development environment.',
-    CRAWL_DISABLED: 'For approved website sources, configure KNOWLEDGE_CRAWL_ENABLED and KNOWLEDGE_CRAWL_CONTACT.',
+    CRAWL_DISABLED: 'For approved website sources, enable crawling for this environment and configure KNOWLEDGE_CRAWL_CONTACT.',
     SOURCE_URL_MISSING: 'Edit the knowledge source and queue a job with an approved HTTPS URL.',
     JOB_NOT_FOUND: 'Check the project and queued job ID. The job may have been replaced or removed.',
     JOB_NOT_PENDING: 'Refresh the source status. Let an active run finish, or queue a new job when appropriate.',
     JOB_LEASE_LOST: 'Refresh the source status. The job may have been cancelled, replaced, or its lease expired.',
-    JOB_RESPONSE_INVALID: 'Check that the development project has the current knowledge migration and source configuration.',
+    JOB_RESPONSE_INVALID: 'Check that the Supabase project has the current knowledge migration and source configuration.',
     RPC_PERMISSION: 'Verify the backend RPC credential, its grants, and the queued job owner’s current website permissions.',
-    RPC_SCHEMA: 'Verify the knowledge migrations and RPC signatures on the designated development project.',
+    RPC_SCHEMA: 'Verify the knowledge migrations and RPC signatures on the designated Supabase project.',
     RPC_INPUT: 'Verify the source and chatbot configuration against the deployed knowledge migration.',
     RPC_UNAVAILABLE: 'Check Supabase connectivity and service health, then refresh the job status before rerunning.',
     QUOTA_DENIED: 'Check chatbot and project budgets and the embedding rate limit. Wait for the applicable window before queueing again.',
@@ -48,7 +48,7 @@ const messages = {
     ATTACHMENT_SCOPE: 'Check the source and attachment association. Replace a missing or inconsistent upload.',
     EXTRACTION_FAILED: 'Verify the PDF/TXT file and the configured extraction tools. Image-only PDFs may contain no extractable text.',
     CHUNK_INVALID: 'Check the source text and chunk-size and overlap settings.',
-    OPENAI_AUTH: 'Verify the server-side OpenAI key and development project permissions.',
+    OPENAI_AUTH: 'Verify the server-side OpenAI key and project permissions.',
     OPENAI_MODEL: 'Verify that the configured embedding model is available to the project and supports 1536 dimensions.',
     OPENAI_REQUEST: 'Check the embedding model configuration and request limits.',
     OPENAI_QUOTA: 'Check OpenAI project billing and quota before queueing another run.',
@@ -56,7 +56,7 @@ const messages = {
     OPENAI_UNAVAILABLE: 'Check OpenAI service health and network connectivity. Review usage before queueing another run.',
     EMBEDDING_DIMENSIONS: 'Configure a model that returns 1536-dimensional vectors.',
     EMBEDDING_RESPONSE: 'The embedding result was incomplete or invalid. Check the configured model before queueing another run.',
-    DATABASE_DIMENSIONS: 'Verify the development migration and the 1536-dimensional pgvector column.',
+    DATABASE_DIMENSIONS: 'Verify the Supabase migration and the 1536-dimensional pgvector column.',
     WEBSITE_CHANGED: 'Verify the registered website URL and queue a fresh approved indexing job.',
     INDEX_PERSISTENCE: 'Check database constraints and migration compatibility. Inspect job status before rerunning.',
     USAGE_FINALIZE_FAILED: 'Inspect development usage records. The reservation may still be charged.',
@@ -172,6 +172,12 @@ export function diagnose(stage: Stage, error: unknown, requestedTokens?: number)
     return new KnowledgeDiagnostic(stage, fallback[stage as keyof typeof fallback] ?? 'UNEXPECTED');
 }
 
+export function isRetryableKnowledgeError(error: KnowledgeDiagnostic) {
+    return ['DNS_FAILED', 'HTTPS_FAILED', 'REQUEST_TIMEOUT', 'JOB_TIMEOUT', 'JOB_CANCELLED', 'RPC_UNAVAILABLE',
+        'QUOTA_EMBEDDING_RATE', 'OPENAI_RATE_LIMIT', 'OPENAI_UNAVAILABLE'].includes(error.code)
+        || (error.stage === 'crawl' && error.status !== undefined && (error.status === 429 || error.status >= 500));
+}
+
 export async function atStage<T>(stage: Stage, work: () => Promise<T>): Promise<T> {
     try { return await work(); }
     catch (error) { throw diagnose(stage, error); }
@@ -219,6 +225,12 @@ export function readKnowledgeCommandEnv(values: NodeJS.ProcessEnv, cleanup: bool
         }
         if (!cleanup && env.PRODUCTION_INGESTION_ENABLED !== 'true') {
             throw new KnowledgeDiagnostic('environment', 'ENV_INVALID', undefined, undefined, ['PRODUCTION_INGESTION_ENABLED']);
+        }
+        if (!cleanup) {
+            const fields = ['OPENAI_API_KEY', 'OPENAI_EMBEDDING_MODEL', 'OPENAI_DAILY_TOKEN_BUDGET',
+                'OPENAI_EMBEDDING_USD_PER_MILLION'] as const;
+            const missing = fields.filter(key => env[key] === undefined);
+            if (missing.length) throw new KnowledgeDiagnostic('environment', 'ENV_INVALID', undefined, undefined, missing);
         }
         return env;
     }

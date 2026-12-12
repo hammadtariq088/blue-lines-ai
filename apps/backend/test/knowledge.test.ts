@@ -219,7 +219,7 @@ describe('knowledge ingestion and retrieval', () => {
             text: 'Existing data', path: null, websiteUrl: 'https://business.example.org', signatures: [] }).mockResolvedValue(null);
         const embed = vi.fn().mockRejectedValue(new Error('Cancelled'));
         await expect(processKnowledgeJob(ids.source, { rpc, download: vi.fn() }, { embed }, options, signal)).rejects.toMatchObject({ code: 'EMBEDDING_RESPONSE' });
-        expect(rpc.mock.calls.map(call => call[1].operation)).toEqual(['claim', 'fail']);
+        expect(rpc.mock.calls.map(call => call[1].operation)).toEqual(['claim', 'progress', 'progress', 'fail']);
     });
 
     it('sends the full scope and model to hybrid search and keeps evidence references for the same PDF', async () => {

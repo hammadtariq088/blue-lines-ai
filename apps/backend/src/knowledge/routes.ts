@@ -2,6 +2,7 @@ import express, { type Express, type Response } from 'express';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
+import { knowledgeCancelSchema, knowledgeQueueSchema } from '@blue-lines/shared';
 import { HttpError } from '../http-error.js';
 import { MAX_FILE_BYTES, validateFile } from './content.js';
 import { approvedUrl } from './crawl.js';
@@ -31,13 +32,15 @@ export function registerKnowledge(app: Express, store: KnowledgeStore | undefine
         res.locals.knowledgeScope = { tenant, site, actor: userId, url: data.url };
         next();
     });
+    async function callerRpc(res: Response, name: string, args: Record<string, unknown> = {}) {
+        const { tenant, site } = scope(res);
+        const { data, error } = await caller(res).db.rpc(name, { ...args, tenant, site });
+        if (error) throw knowledgeRpcError(error.code);
+        return data;
+    }
     async function manage(res: Response, operation: string, source: string, payload = {}) {
         const { tenant, site, actor } = scope(res);
-        if (options.production && operation !== 'queue') {
-            const { data, error } = await caller(res).db.rpc('manage_knowledge_source', { tenant, site, source, operation, payload });
-            if (error) throw knowledgeRpcError(error.code);
-            return data;
-        }
+        if (options.production) return callerRpc(res, 'manage_knowledge_source', { source, operation, payload });
         if (!store) throw new HttpError(503, 'Knowledge ingestion unavailable');
         return store.rpc('knowledge_manage', { tenant, site, actor, operation, source, payload });
     }
@@ -57,13 +60,10 @@ export function registerKnowledge(app: Express, store: KnowledgeStore | undefine
         res.json({ data });
     });
     app.get(root, async (_req, res) => {
-        const { tenant, site } = scope(res);
-        const { data, error } = await caller(res).db.from('knowledge_sources')
-            .select('id,chatbot_id,source_type,title,status,location,job_id,failure,file_ready,created_at')
-            .eq('organization_id', tenant).eq('website_id', site).not('source_type', 'is', null)
-            .order('created_at', { ascending: false }).limit(50);
-        if (error) throw new HttpError(503, 'Knowledge source list unavailable');
-        res.json({ data: { sources: data, capabilities: { ingestion: options.ingestion, crawl: options.crawl } } });
+        const sources = await callerRpc(res, 'knowledge_directory');
+        res.json({ data: { sources, capabilities: {
+            ingestion: options.ingestion, crawl: options.crawl, automatic: Boolean(options.production),
+        } } });
     });
     app.get(root + '/:sourceId', async (req, res) => {
         res.json({ data: await manage(res, 'detail', z.uuid().parse(req.params.sourceId)) });
@@ -103,13 +103,22 @@ export function registerKnowledge(app: Express, store: KnowledgeStore | undefine
     app.post(root + '/:sourceId/jobs', async (req, res) => {
         if (!options.ingestion) throw new HttpError(409, 'Knowledge ingestion is disabled');
         const source = z.uuid().parse(req.params.sourceId);
+        const { permission } = knowledgeQueueSchema.parse(req.body ?? {});
         const details = z.object({ type: z.string() }).parse(await manage(res, 'detail', source));
-        if ((details.type === 'url' || details.type === 'sitemap') && !options.crawl) throw new HttpError(409, 'Website crawling is disabled');
-        const data = result.parse(await manage(res, 'queue', source));
+        if (details.type === 'url' || details.type === 'sitemap') {
+            if (!options.crawl) throw new HttpError(409, 'Website crawling is disabled');
+            if (options.production && !permission) throw new HttpError(400, 'Confirm permission to crawl this website before queueing it');
+        }
+        const data = result.parse(options.production
+            ? await callerRpc(res, 'queue_knowledge_source', { source, crawl_approved: permission ?? false })
+            : await manage(res, 'queue', source));
         res.status(202).json({ data: { jobId: data.jobId } });
     });
     app.post(root + '/:sourceId/cancel', async (req, res) => {
-        await manage(res, 'cancel', z.uuid().parse(req.params.sourceId));
+        const source = z.uuid().parse(req.params.sourceId);
+        const { jobId } = knowledgeCancelSchema.parse(req.body ?? {});
+        if (jobId) await callerRpc(res, 'cancel_knowledge_job', { source, job: jobId });
+        else await manage(res, 'cancel', source);
         res.status(204).end();
     });
     app.delete(root + '/:sourceId', async (req, res) => {

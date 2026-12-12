@@ -37,7 +37,7 @@ export function checkProductionEnv(env: Env, ctx: z.RefinementCtx) {
 
     const features = runtimeFeatures(env);
     const chat = features.testChat || features.widget;
-    const embeddings = features.rag || features.ingestion;
+    const embeddings = features.rag;
     const require = (keys: readonly (keyof Env)[]) => {
         for (const key of keys) if (env[key] === undefined) issue(key, 'Required by enabled production features');
     };

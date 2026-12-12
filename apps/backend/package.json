@@ -9,6 +9,7 @@
     "start": "node --env-file-if-exists=.env dist/server.js",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
+    "start:knowledge-worker": "node dist/knowledge-worker.js",
     "start:knowledge": "node dist/knowledge-job.js --production",
     "knowledge:ingest": "node --env-file-if-exists=.env --import tsx src/knowledge/command.ts"
   },
