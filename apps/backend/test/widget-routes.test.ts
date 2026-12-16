@@ -163,3 +163,69 @@ it('isolates production visitor sessions and streams public responses without pr
         sid: scope.session, uses_live: true, result: 'completed',
     }));
 });
+
+describe('production support widget', () => {
+    const liveScope = { ...scope, live: true };
+    function supportFixture(handling: 'human' | 'ai', active = true) {
+        const provider = vi.fn(async function* () {
+            yield { type: 'done' as const, usage: { input_tokens: 0, output_tokens: 0 }, limited: false };
+        });
+        const rpc = vi.fn(async (name: string, args?: Record<string, unknown>) => {
+            if (name === 'widget_open') return { ...liveScope, widget };
+            if (name === 'widget_connection_status') return widget;
+            switch (args?.operation) {
+                case 'enable_resume': return {};
+                case 'resume': return { publicId: scope.publicId };
+                case 'history': return { widget, publicId: scope.publicId, handling, status: 'open', streaming: false,
+                    leadSaved: false, leadForm: null, leadFormRevision: null, messages: [], email: 'unexpected@example.invalid' };
+                case 'begin': return handling === 'human' ? { handling } : { turn, revision: 1, business: 'Fixture', history: [],
+                    settings: { instructions: 'Protected instructions', contact: '', dailyTokens: 100000, requestsPerMinute: 3 } };
+                case 'guard': return { active };
+                case 'lead': return { saved: true };
+                case 'finish': return { accepted: active };
+            }
+            throw new Error('Unexpected support call');
+        });
+        const app = createApp({ ...environment, NODE_ENV: 'production', PRODUCTION_WIDGET_ENABLED: 'true' }, undefined, undefined,
+            instance => registerWidget(instance, { origins: [origin], secret, provider, support: true, runtime: 'production',
+                projectLimit: 100000, maxOutput: 512, model: 'fixture', inputRate: 0, outputRate: 0 }, rpc));
+        return { app, provider, rpc };
+    }
+
+    it('labels production and negotiates the old and current WordPress widget contracts', async () => {
+        const { app } = supportFixture('human');
+        const legacy = await request(app, 'POST', '/widget/v1/connection', header, { botId: scope.publicId });
+        expect(legacy).toContain('"widgetVersion":"0.6.1"');
+        expect(legacy).toContain('"runtime":"production"');
+        const current = await request(app, 'POST', '/widget/v1/connection', header, { botId: scope.publicId, widgetVersion: WIDGET_VERSION });
+        expect(current).toContain('"widgetVersion":"' + WIDGET_VERSION + '"');
+    });
+    it('isolates renewable session credentials and sends human-mode messages without starting OpenAI', async () => {
+        const { app, provider } = supportFixture('human');
+        const opened = await request(app, 'POST', '/widget/v1/init', header, { botId: scope.publicId });
+        expect(opened).not.toContain('unexpected@example.invalid');
+        const resume = /"resume":"([^"]+)"/.exec(opened)?.[1];
+        const auth = { ...header, Authorization: 'Bearer ' + resume };
+        expect(await request(app, 'GET', '/widget/v1/session', auth)).toMatch(/^HTTP\/1.1 401/);
+        const renewed = await request(app, 'POST', '/widget/v1/resume', auth, {});
+        const token = /"token":"([^"]+)"/.exec(renewed)?.[1];
+        expect(tokens.verify(token!, origin, true)).toEqual(liveScope);
+        expect(await request(app, 'POST', '/widget/v1/messages', { ...header, Authorization: 'Bearer ' + token },
+            { message: 'Is someone here?' })).toContain('"handling":"human"');
+        expect(provider).not.toHaveBeenCalled();
+    });
+    it('rejects unconsented leads and fences a superseded turn before calling OpenAI', async () => {
+        const { app, provider, rpc } = supportFixture('ai', false);
+        const auth = { ...header, Authorization: 'Bearer ' + tokens.issue(liveScope) };
+        const submission = { requestId: turn, revision: turn, fields: { email: 'visitor@example.invalid' } };
+        expect(await request(app, 'POST', '/widget/v1/lead', auth, { ...submission, consent: false })).toMatch(/^HTTP\/1.1 400/);
+        expect(rpc).not.toHaveBeenCalled();
+        expect(await request(app, 'POST', '/widget/v1/lead', auth, { ...submission, consent: true })).toContain('"saved":true');
+        const response = await request(app, 'POST', '/widget/v1/messages', auth, { message: 'Can you explain my options?' });
+        expect(response).toContain('"interrupted":true');
+        expect(response).not.toContain('event: delta');
+        expect(provider).not.toHaveBeenCalled();
+        expect(rpc).toHaveBeenLastCalledWith('support_widget', expect.objectContaining({ operation: 'finish',
+            payload: expect.objectContaining({ result: 'cancelled', revision: 1 }) }), undefined);
+    });
+});

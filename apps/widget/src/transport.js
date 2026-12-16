@@ -38,7 +38,8 @@ export async function readEvents(body, signal, onDelta) {
 export function httpTransport(base, botId, storage, fetcher = fetch) {
     const key = `blai:1:${base}:${botId}`;
     let token = '';
-    try { token = storage?.getItem(key) ?? ''; } catch { /* Storage can be blocked. */ }
+    let resume = '';
+    try { token = storage?.getItem(key) ?? ''; resume = storage?.getItem(key + ':resume') ?? ''; } catch { /* Storage can be blocked. */ }
     function remember(value) {
         token = value;
         try {
@@ -46,12 +47,29 @@ export function httpTransport(base, botId, storage, fetcher = fetch) {
             else storage?.removeItem(key);
         } catch { /* Memory-only session remains usable. */ }
     }
-    async function request(path, method, signal, payload) {
+    function rememberResume(value) {
+        resume = value;
+        try {
+            if (value) storage?.setItem(key + ':resume', value);
+            else storage?.removeItem(key + ':resume');
+        } catch { /* Memory-only session remains usable. */ }
+    }
+    async function request(path, method, signal, payload, retry = true) {
         const headers = new Headers();
-        if (token && path !== '/init') headers.set('Authorization', 'Bearer ' + token);
+        const credential = path === '/resume' ? resume : token;
+        if (credential && path !== '/init') headers.set('Authorization', 'Bearer ' + credential);
         if (payload) headers.set('Content-Type', 'application/json');
         const response = await fetcher(base + apiPrefix + path, { method, signal, headers, body: payload ? JSON.stringify(payload) : undefined,
             credentials: 'omit', cache: 'no-store', redirect: 'error' });
+        if (retry && resume && path !== '/init' && path !== '/resume' && response.status === 401) {
+            const renewed = await request('/resume', 'POST', signal, {}, false);
+            const data = await renewed.json();
+            if (data.publicId !== botId || typeof data.token !== 'string' || data.token.length > 1500) {
+                throw Object.assign(new Error('Invalid widget session'), { status: 401 });
+            }
+            remember(data.token);
+            return request(path, method, signal, payload, false);
+        }
         if (!response.ok) throw Object.assign(new Error('Widget request failed'), { status: response.status });
         return response;
     }
@@ -60,19 +78,26 @@ export function httpTransport(base, botId, storage, fetcher = fetch) {
         const result = await response.json();
         if (result.publicId !== botId || typeof result.token !== 'string' || result.token.length > 1500) throw new Error('Invalid widget session');
         remember(result.token);
+        rememberResume(typeof result.resume === 'string' && result.resume.length <= 1500 ? result.resume : '');
+        return result;
+    }
+    async function history(signal) {
+        const response = await request('/session', 'GET', signal);
+        const result = await response.json();
+        if (result.publicId !== botId) throw Object.assign(new Error('Invalid widget session'), { status: 401 });
         return result;
     }
     return {
+        history,
+        async handover(signal) { return (await request('/handover', 'POST', signal, {})).json(); },
+        async lead(payload, signal) { return (await request('/lead', 'POST', signal, payload)).json(); },
         async open(signal) {
             if (token) {
                 try {
-                    const response = await request('/session', 'GET', signal);
-                    const result = await response.json();
-                    if (result.publicId !== botId) throw Object.assign(new Error('Invalid widget session'), { status: 401 });
-                    return result;
+                    return await history(signal);
                 } catch (error) {
                     if (![401,404].includes(error.status)) throw error;
-                    remember('');
+                    remember(''); rememberResume('');
                 }
             }
             return init(signal);
@@ -81,7 +106,7 @@ export function httpTransport(base, botId, storage, fetcher = fetch) {
             if (token) {
                 try { await request('/session', 'DELETE', signal); }
                 catch (error) { if (![401,404].includes(error.status)) throw error; }
-                remember('');
+                remember(''); rememberResume('');
             }
             return init(signal);
         },

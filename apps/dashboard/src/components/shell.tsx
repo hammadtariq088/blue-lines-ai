@@ -4,9 +4,10 @@ import { useRef, useState } from 'react';
 import Link from 'next/link';
 import { usePathname, useRouter } from 'next/navigation';
 import { useTheme } from 'next-themes';
-import { Bell, Building2, ChevronDown, ChevronRight, Globe2, Layers3, LogOut, Menu, PanelLeftClose, PanelLeftOpen, SunMoon, X } from 'lucide-react';
+import { Building2, ChevronDown, ChevronRight, Globe2, Layers3, LogOut, Menu, PanelLeftClose, PanelLeftOpen, SunMoon, X } from 'lucide-react';
 import { Button } from './ui/button';
 import { browserClient } from '@/lib/supabase/browser';
+import { SupportNotifications } from './support-notifications';
 import { navigation } from './navigation';
 import { useWorkspace, WorkspaceProvider } from './workspace-context';
 
@@ -114,10 +115,7 @@ function WorkspaceShell({ children, email }: { children: React.ReactNode; email:
                     </nav>
                     <div className="ml-auto flex shrink-0 items-center gap-1">
                         <Button variant="ghost" className="px-2" aria-label="Toggle color theme" onClick={() => setTheme(resolvedTheme === 'dark' ? 'light' : 'dark')}><SunMoon size={19}/></Button>
-                        <UtilityMenu label="Notifications" trigger={<Bell size={19}/>}>
-                            <p className="font-semibold">Notifications</p>
-                            <p className="mt-2 text-sm text-muted-foreground">Workspace notifications are not configured.</p>
-                        </UtilityMenu>
+                        <SupportNotifications/>
                         <UtilityMenu label="User profile" trigger={<span className="grid size-8 place-items-center rounded-full bg-primary/15 text-sm font-bold text-primary">{email.slice(0, 1).toUpperCase()}</span>}>
                             <p className="break-all px-2 py-1 text-sm font-medium">{email}</p>
                             <Button asChild variant="ghost" className="w-full justify-start"><Link href="/settings">Account settings</Link></Button>

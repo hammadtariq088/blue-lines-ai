@@ -2,7 +2,7 @@
   all: initial; position: fixed; z-index: 2147483000; bottom: max(12px, env(safe-area-inset-bottom)); right: max(12px, env(safe-area-inset-right));
   --lane: 0; --primary: #2459e0; --on-primary: white; --header: #183978; --on-header: white; --background: #f5f7fb; --on-background: #111827;
   --assistant: white; --on-assistant: #111827; --visitor: #dbe7ff; --on-visitor: #111827;
-  --width: 360px; --height: 520px; --radius: 20px;
+  --width: 390px; --height: 520px; --radius: 20px;
   font: normal 14px/1.45 ui-sans-serif, system-ui, sans-serif; color: var(--on-background);
 }
 :host([data-side=left]) { right: auto; left: max(12px, env(safe-area-inset-left)); }
@@ -68,4 +68,26 @@ input:not([type=checkbox]) { min-width: 0; width: 100%; padding: 7px 9px; border
 @media (prefers-reduced-motion: no-preference) {
   .typing:empty::before { animation: pulse 1s ease-in-out infinite alternate; }
   @keyframes pulse { to { opacity: .4; } }
+}
+
+.header { padding: 13px; }
+.messages { padding: 14px 12px; }
+.row { margin-bottom: 11px; }
+.bubble { padding: 9px 11px; line-height: 1.5; border: 1px solid #8293ac35; }
+.assistant .bubble { border-start-start-radius: 5px; }
+.user .bubble { border-end-end-radius: 5px; }
+.agent .bubble { border-color: var(--primary); }
+.agent-label,.bubble time { display: block; font-size: 11px; font-weight: 600; }
+.bubble time { margin-top: 4px; opacity: .82; }
+.support-status { padding: 5px 12px; border-bottom: 1px solid #8293ac55; font-size: 12px; font-weight: 600; }
+.reply-badge { position: absolute; bottom: calc(56px + var(--lane) * 61px); white-space: nowrap; padding: 5px 9px; border-radius: 8px; background: var(--header); color: var(--on-header); }
+.citation { margin-top: 5px; font-size: 12px; }
+.citation summary { cursor: pointer; width: fit-content; }
+.lead select,.lead textarea { width: 100%; font: inherit; color: #101827; background: white; border: 1px solid #8293ac; border-radius: 8px; padding: 6px; }
+.lead textarea { min-height: 55px; resize: vertical; }
+textarea:focus-visible,select:focus-visible,summary:focus-visible { outline: 2px solid #2873ff; outline-offset: 2px; }
+.support { max-height: min(36dvh,230px); }
+@media (max-width: 420px) {
+  .header,.messages { padding: 9px; }
+  .window { max-width: calc(100vw - max(12px,env(safe-area-inset-left)) - max(12px,env(safe-area-inset-right))); }
 }

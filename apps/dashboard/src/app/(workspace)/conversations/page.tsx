@@ -1,5 +1,6 @@
-import { FutureModule } from '@/components/future-module';
+import { Suspense } from 'react';
+import { ConversationsInbox } from '@/components/conversations-inbox';
 
 export default function Page() {
-    return <FutureModule module="conversations"/>;
+    return <Suspense fallback={<p role="status">Loading workspace…</p>}><ConversationsInbox/></Suspense>;
 }

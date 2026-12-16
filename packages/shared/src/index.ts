@@ -22,3 +22,4 @@ export * from './widget-contract';
 export * from './ai-quota';
 export * from './retrieval';
 export * from './knowledge';
+export * from './support';

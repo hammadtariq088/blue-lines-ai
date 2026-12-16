@@ -18,10 +18,10 @@ add_filter( 'pre_http_request', function ( $response, $args, $url ) {
 	$headers = array( 'access-control-allow-origin' => $origin );
 	$widget = \BlueLinesAI\Chat\Widget_Release::class;
 	if ( $url === $api . '/widget/v1/connection' && $args['method'] === 'POST' ) {
-		if ( json_decode( $args['body'], true ) !== array( 'botId' => $bot ) || $args['limit_response_size'] !== 1024 ) {
+		if ( json_decode( $args['body'], true ) !== array( 'botId' => $bot, 'widgetVersion' => $widget::VERSION ) || $args['limit_response_size'] !== 1024 ) {
 			return new WP_Error( 'invalid_fixture_connection_request' );
 		}
-		$body = wp_json_encode( array( 'publicId' => $bot, 'widgetVersion' => $widget::VERSION, 'mock' => true ) );
+		$body = wp_json_encode( array( 'publicId' => $bot, 'widgetVersion' => $widget::VERSION, 'mock' => true, 'runtime' => 'development' ) );
 	} elseif ( $url === $api . $widget::ASSET_PATH && $args['method'] === 'GET' && $args['limit_response_size'] === 65536 ) {
 		$headers['content-type'] = 'text/javascript';
 		$body = file_get_contents( BLAI_DISPOSABLE_WIDGET_FILE );

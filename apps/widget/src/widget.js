@@ -80,6 +80,11 @@ function mount(script, registry, key, transport, languageHint) {
     list.tabIndex = 0;
     const activity = el(doc, 'p', undefined, 'activity');
     activity.setAttribute('role', 'status');
+    const supportStatus = el(doc, 'p', undefined, 'support-status');
+    supportStatus.setAttribute('role', 'status');
+    supportStatus.hidden = true;
+    const replyBadge = el(doc, 'span', undefined, 'reply-badge');
+    replyBadge.hidden = true;
     const retry = el(doc, 'button', undefined, 'plain retry');
     retry.type = 'button';
     retry.hidden = true;
@@ -108,10 +113,10 @@ function mount(script, registry, key, transport, languageHint) {
     footer.append(compose, controls, support);
     const demoMark = el(doc, 'small', undefined, 'demo');
     demoMark.hidden = true;
-    panel.append(head, demoMark, list, activity, retry, footer);
+    panel.append(head, supportStatus, demoMark, list, activity, retry, footer);
     const launcher = iconButton(doc, 'message', 'accent launcher', '');
     launcher.setAttribute('aria-controls', 'chat');
-    shell.append(panel, launcher);
+    shell.append(panel, launcher, replyBadge);
     shadow.append(style, shell);
     const media = doc.defaultView.matchMedia('(prefers-color-scheme: dark)');
     let locale = words[languageHint] ?? words.en;
@@ -122,6 +127,13 @@ function mount(script, registry, key, transport, languageHint) {
     let busy = false;
     let controller;
     let ready = false;
+    let state;
+    let messagesKey = '';
+    let pollTimer;
+    let pollBudget = 0;
+    let revision = 0;
+    let lastAgent;
+    let unseenAgent = false;
 
     const entry = {
         position: () => widget?.position === 'left' ? 'left' : 'right',
@@ -130,6 +142,37 @@ function mount(script, registry, key, transport, languageHint) {
     };
     if (!registry.add(key, entry)) return;
     function scroll() { list.scrollTop = list.scrollHeight; }
+    function nearEnd() { return list.scrollHeight - list.scrollTop - list.clientHeight < 64; }
+    function terminal() { return ['resolved', 'closed'].includes(state?.status); }
+    function updateSupportState() {
+        supportStatus.hidden = !state?.support;
+        supportStatus.textContent = terminal() ? locale.conversationClosed : state?.handling === 'human' ? locale.agent
+            : state?.handling === 'requested' ? locale.waiting : locale.ai;
+        replyBadge.hidden = !unseenAgent || showing;
+        replyBadge.textContent = locale.agentReply;
+        if (!showing && unseenAgent) titleCopy(launcher, locale.agentReply);
+    }
+    function poll(restart = false) {
+        if (restart) pollBudget = 60;
+        if (pollTimer !== undefined) doc.defaultView.clearTimeout(pollTimer);
+        if (!state?.support || !pollBudget || (!showing && state.handling === 'ai')) return;
+        pollTimer = doc.defaultView.setTimeout(async () => {
+            if (doc.visibilityState === 'hidden' || busy) { poll(); return; }
+            const requestRevision = revision;
+            pollBudget--;
+            try {
+                const result = await transport.history(AbortSignal.timeout(6000));
+                if (requestRevision === revision && !busy) updateHistory(result);
+            } catch (error) {
+                if ([401,404].includes(error?.status) && requestRevision === revision) {
+                    ready = false; busyState(false); retry.hidden = false;
+                    status(locale.expired);
+                    return;
+                }
+            }
+            poll();
+        }, 7000);
+    }
     function status(text) { activity.textContent = text; }
     function updateLabels() {
         panel.lang = widget?.language ?? languageHint;
@@ -144,6 +187,7 @@ function mount(script, registry, key, transport, languageHint) {
         reset.textContent = locale.newChat;
         contact.textContent = locale.support;
         stop.textContent = locale.stop;
+        updateSupportState();
         retry.textContent = locale.retry;
         demoMark.textContent = locale.live;
         demoMark.hidden = !isDemo;
@@ -181,6 +225,23 @@ function mount(script, registry, key, transport, languageHint) {
         }
         const privacy = safeLink(widget.privacyUrl);
         if (privacy) support.append(supportLink(locale.privacy, privacy));
+        if (state?.support) {
+            const request = el(doc, 'button', locale.requestAgent, 'plain');
+            request.type = 'button';
+            request.disabled = state.handling !== 'ai' || terminal();
+            request.addEventListener('click', async () => {
+                request.disabled = true;
+                try {
+                    state.handling = (await transport.handover(AbortSignal.timeout(8000))).handling;
+                    updateSupportState();
+                    poll(true);
+                } catch (error) { status(requestError(error)); request.disabled = false; }
+            });
+            support.append(request);
+            if (state.leadSaved) support.append(el(doc, 'p', locale.leadSaved));
+            else if (state.leadForm?.enabled && !terminal()) buildLeadForm(state.leadForm);
+            return;
+        }
         if (!widget.leads?.enabled || (!isDemo && (!privacy || !emailFormat.test(widget.email)))) return;
         const form = el(doc, 'form', undefined, 'lead');
         function field(label, type) {
@@ -213,20 +274,121 @@ function mount(script, registry, key, transport, languageHint) {
         });
         support.append(form);
     }
-    function bubble(role, value = '', citations, cards) {
+    function buildLeadForm(config) {
+        const formRevision = state.leadFormRevision;
+        const form = el(doc, 'form', undefined, 'lead');
+        const controls = [];
+        const steps = [];
+        const disclosure = el(doc, 'p', config.disclosure);
+        const finish = el(doc, 'div', undefined, 'lead');
+        const consent = el(doc, 'label', undefined, 'consent');
+        const check = el(doc, 'input');
+        check.type = 'checkbox';
+        consent.append(check, doc.createTextNode(locale.consent));
+        finish.append(disclosure, consent);
+        for (const field of config.fields) {
+            const wrapper = el(doc, 'label', field.label);
+            const control = el(doc, field.key === 'description' ? 'textarea' : field.key === 'contactMethod' ? 'select' : 'input');
+            if (field.key === 'contactMethod') {
+                for (const [value, title] of [['', '—'], ['email', locale.email], ['phone', locale.phone], ['whatsapp', 'WhatsApp']]) {
+                    const option = el(doc, 'option', title);
+                    option.value = value;
+                    control.append(option);
+                }
+            } else if (field.key !== 'description') {
+                control.type = { email: 'email', website: 'url', phone: 'tel', whatsapp: 'tel' }[field.key] ?? 'text';
+                control.autocomplete = 'off';
+            }
+            control.maxLength = {
+                fullName: 120, email: 254, phone: 40, whatsapp: 40, company: 120, website: 500,
+                country: 100, service: 160, description: 1800, budget: 100, followUpTime: 120,
+            }[field.key] ?? 120;
+            control.required = field.required;
+            wrapper.append(control);
+            controls.push([field.key, control, field.required]);
+            steps.push(wrapper);
+            form.append(wrapper);
+        }
+        form.append(finish);
+        const back = el(doc, 'button', locale.back, 'plain');
+        back.type = 'button';
+        const sendLead = el(doc, 'button', locale.share, 'plain');
+        sendLead.type = 'submit';
+        form.append(back, sendLead);
+        let step = 0;
+        let requestId;
+        function showStep(moveFocus = false) {
+            const collecting = config.gradual && step < steps.length;
+            steps.forEach((wrapper, index) => {
+                wrapper.hidden = config.gradual && index !== step;
+                controls[index][1].required = controls[index][2] && !wrapper.hidden;
+            });
+            finish.hidden = collecting;
+            check.required = !collecting;
+            back.hidden = !config.gradual || !step;
+            sendLead.textContent = collecting ? locale.next : locale.share;
+            if (moveFocus) (collecting ? controls[step][1] : check).focus();
+        }
+        showStep();
+        back.addEventListener('click', () => { step--; showStep(true); });
+        form.addEventListener('submit', async event => {
+            event.preventDefault();
+            if (config.gradual && step < steps.length) { step++; showStep(true); return; }
+            if (!check.checked) return;
+            const fields = Object.fromEntries(controls.map(([key, control]) => [key, control.value.trim()]).filter(([, value]) => value));
+            if (!Object.keys(fields).length) { status(locale.missingLead); return; }
+            sendLead.disabled = true;
+            try {
+                requestId ??= doc.defaultView.crypto.randomUUID();
+                const result = await transport.lead({ requestId, revision: formRevision, consent: true, fields }, AbortSignal.timeout(10000));
+                if (result.saved !== true) throw new Error('Lead not saved');
+                state.leadSaved = true;
+                form.replaceChildren(el(doc, 'p', locale.leadSaved));
+                status(locale.leadSaved);
+            } catch (error) {
+                if (error?.status === 409) {
+                    try { updateHistory(await transport.history(AbortSignal.timeout(5000))); buildSupport(); }
+                    catch { status(requestError(error)); }
+                    status(locale.formChanged);
+                } else {
+                    status(error?.status === 400 ? locale.missingLead : requestError(error));
+                    sendLead.disabled = false;
+                }
+            }
+        });
+        support.append(form);
+    }
+    function addSources(body, citations) {
+        if (!citations?.length) return;
+        const details = el(doc, 'details', undefined, 'citation');
+        details.append(el(doc, 'summary', locale.sources), sourceLinks(doc, citations, locale.sources));
+        body.append(details);
+    }
+    function bubble(role, value = '', citations, cards, createdAt) {
         const row = el(doc, 'div', undefined, role === 'user' ? 'row user' : 'row assistant');
         if (role === 'assistant') { const avatar = pngImage(doc, widget?.avatar); if (avatar) row.append(avatar); }
         const body = el(doc, 'div', undefined, 'bubble');
         body.dir = 'auto';
-        if (role === 'assistant') body.append(markdown(doc, value));
+        if (role === 'assistant' || role === 'agent') body.append(markdown(doc, value));
         else body.textContent = value;
-        if (citations?.length) body.append(sourceLinks(doc, citations, locale.sources));
+        if (role === 'agent') {
+            row.classList.add('agent');
+            body.prepend(el(doc, 'p', locale.agent, 'agent-label'));
+        }
+        addSources(body, citations);
+        if (createdAt && !Number.isNaN(Date.parse(createdAt))) {
+            const stamp = el(doc, 'time', new Date(createdAt).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }));
+            stamp.dateTime = createdAt;
+            body.append(stamp);
+        }
         if (cards?.length) body.append(productCards(doc, cards));
         row.append(body); list.append(row);
         return body;
     }
     function apply(result) {
         widget = result.widget;
+        state = result;
+        lastAgent = result.messages.filter(row => row.role === 'agent').at(-1)?.id;
         isDemo = result.demo === true || result.mock === true;
         locale = words[widget.language] ?? words.en;
         name.textContent = widget.name;
@@ -237,6 +399,12 @@ function mount(script, registry, key, transport, languageHint) {
         updateLabels();
         branding.hidden = !widget.showBranding;
         buildSupport();
+        renderHistory(result);
+        ready = true;
+        scroll();
+        poll(true);
+    }
+    function renderHistory(result) {
         list.replaceChildren();
         bubble('assistant', widget.welcome);
         const suggestions = el(doc, 'div', undefined, 'suggestions');
@@ -246,14 +414,35 @@ function mount(script, registry, key, transport, languageHint) {
             button.addEventListener('click', () => void submit(value));
             suggestions.append(button);
         }
-        list.append(suggestions);
-        for (const row of result.messages.slice(-60)) bubble(row.role, row.content, row.citations);
-        ready = true;
-        scroll();
+        if (!result.messages.length && !terminal()) list.append(suggestions);
+        for (const row of result.messages.slice(-60)) bubble(row.role, row.content, row.citations, undefined, row.createdAt);
+        messagesKey = JSON.stringify(result.messages.map(row => row.id ?? [row.role, row.content]));
+    }
+    function updateHistory(result) {
+        const key = JSON.stringify(result.messages.map(row => row.id ?? [row.role, row.content]));
+        const recent = result.messages.filter(row => row.role === 'agent').at(-1)?.id;
+        const changed = state?.handling !== result.handling || state?.status !== result.status;
+        state = result;
+        if (recent && recent !== lastAgent) {
+            unseenAgent = !showing;
+            status(locale.agentReply);
+        }
+        lastAgent = recent;
+        if (key !== messagesKey) {
+            const atEnd = nearEnd();
+            const previousTop = list.scrollTop;
+            renderHistory(result);
+            if (atEnd) scroll();
+            else list.scrollTop = previousTop;
+        }
+        if (changed && support.hidden) buildSupport();
+        busyState(false);
+        updateSupportState();
     }
     function busyState(value, streaming = false) {
         busy = value;
-        input.disabled = send.disabled = reset.disabled = !ready || busy;
+        reset.disabled = !ready || busy;
+        input.disabled = send.disabled = !ready || busy || terminal();
         stop.hidden = !streaming;
     }
     function requestError(error) {
@@ -262,6 +451,7 @@ function mount(script, registry, key, transport, languageHint) {
     }
     async function open(resetHistory = false) {
         if (busy) return;
+        revision++;
         retry.hidden = true;
         status(locale.loading);
         busyState(true);
@@ -279,7 +469,8 @@ function mount(script, registry, key, transport, languageHint) {
     }
     async function submit(value) {
         const message = value.trim().slice(0, 2000);
-        if (!message || !ready || busy) return;
+        if (!message || !ready || busy || terminal()) return;
+        revision++;
         retry.hidden = true;
         const controllerNow = new AbortController();
         controller = controllerNow;
@@ -287,31 +478,44 @@ function mount(script, registry, key, transport, languageHint) {
         if (showing) stop.focus();
         input.value = '';
         bubble('user', message);
-        const response = bubble('assistant');
-        response.replaceChildren();
-        response.classList.add('typing');
+        const human = state?.handling === 'human' || state?.handling === 'requested';
+        const response = human ? undefined : bubble('assistant');
+        response?.replaceChildren();
+        response?.classList.add('typing');
         let output = '';
-        status(locale.replying);
+        status(human ? locale.sending : locale.replying);
         scroll();
         try {
             const done = await transport.send(message, AbortSignal.any([controllerNow.signal, AbortSignal.timeout(35000)]), text => {
                 output = (output + text).slice(0, 16000);
-                response.textContent = output;
-                scroll();
+                const pinned = nearEnd();
+                if (response) response.textContent = output;
+                if (pinned) scroll();
             });
-            response.replaceChildren(markdown(doc, output));
-            if (done.citations?.length) response.append(sourceLinks(doc, done.citations, locale.sources));
-            if (done.products?.length) response.append(productCards(doc, done.products));
-            status(locale.answered);
+            if (done.handling || done.interrupted) {
+                response?.parentElement.remove();
+                if (done.handling) state.handling = done.handling;
+                updateSupportState();
+                status(done.handling ? locale.sent : locale.stopped);
+                if (state?.support) {
+                    try { updateHistory(await transport.history(AbortSignal.timeout(5000))); } catch { /* Polling will retry. */ }
+                }
+            } else if (response) {
+                response.replaceChildren(markdown(doc, output));
+                addSources(response, done.citations);
+                if (done.products?.length) response.append(productCards(doc, done.products));
+                status(locale.answered);
+            }
         } catch (error) {
-            if (!output) {
-                response.parentElement.remove();
+            if (!output || state?.support) {
+                response?.parentElement.remove();
                 if (!controllerNow.signal.aborted) input.value = message;
             }
             status(controllerNow.signal.aborted ? locale.stopped : requestError(error));
             if ([401,404].includes(error?.status)) { ready = false; retry.hidden = false; }
         } finally {
-            response.classList.remove('typing');
+            response?.classList.remove('typing');
+            if (state?.support) { messagesKey = ''; poll(true); }
             controller = undefined;
             busyState(false);
             if (ready && showing) input.focus();
@@ -322,9 +526,14 @@ function mount(script, registry, key, transport, languageHint) {
         showing = value;
         panel.hidden = !value;
         updateLabels();
-        if (value) { close.focus(); if (!ready) void open(); }
-        else {
+        if (value) {
+            unseenAgent = false;
+            updateSupportState();
+            close.focus();
+            if (!ready) void open(); else poll(true);
+        } else {
             controller?.abort();
+            poll();
             if (restoreFocus) launcher.focus();
         }
     }
@@ -341,6 +550,7 @@ function mount(script, registry, key, transport, languageHint) {
     stop.addEventListener('click', () => controller?.abort());
     reset.addEventListener('click', () => void open(true));
     contact.addEventListener('click', () => {
+        if (support.hidden && state?.support) buildSupport();
         support.hidden = !support.hidden;
         contact.setAttribute('aria-expanded', String(!support.hidden));
     });

@@ -8,7 +8,7 @@ export function demoTransport(language = 'en') {
         welcome: language === 'ur' ? 'سلام! یہ ایک نمونہ چیٹ ہے۔' : language === 'ur-Latn' ? 'Salam! Yeh mock chat hai.' : 'Hello! Try the launcher, sources, and support form.',
         suggestions: language === 'ur' ? ['یہ کیسے کام کرتا ہے؟'] : language === 'ur-Latn' ? ['Yeh kaise kaam karta hai?'] : ['How does this demo work?'],
         placeholder: words[language].placeholder, icon: 'message', position: language === 'en' ? 'right' : 'left',
-        width: 360, height: 520, radius: 20, theme: 'system', language, supportMessage: words[language].live,
+        width: 390, height: 520, radius: 20, theme: 'system', language, supportMessage: words[language].live,
         whatsapp: '', email: '', leads: { enabled: true, name: true, email: true, consent: words[language].consent },
         privacyUrl: '', showBranding: false, domains: [],
     };

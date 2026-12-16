@@ -9,6 +9,7 @@ import { organizationSchema, websiteSchema, websitePatchSchema, idSchema, type M
 import type { Env } from './env.js';
 import { isBuilderPath } from './builder/routes.js';
 import { runtimeFeatures } from './production.js';
+import { registerSupport } from './support.js';
 import { HttpError } from './http-error.js';
 export { HttpError } from './http-error.js';
 type Context = {
@@ -137,6 +138,7 @@ export function createApp(env: Env, authenticate?: Authenticator, configureInter
             throw new HttpError(404, 'Website not found');
         res.status(204).end();
     });
+    if (runtimeFeatures(env).support) registerSupport(app);
     configureInternalChat?.(app);
     app.use((_req, _res, next) => next(new HttpError(404, 'Not found')));
     app.use((error: unknown, _req: Request, res: Response, _next: NextFunction) => {

@@ -22,6 +22,10 @@ export function databaseReadiness(env: Env) {
                 const results = await Promise.all([
                     db.rpc('deployment_readiness'), privileged?.rpc('knowledge_dimensions'),
                 ]);
+                if (features.support) {
+                    const support = await db.rpc('support_readiness');
+                    if (support.error || support.data !== true) return false;
+                }
                 return results.every(result => !result || (!result.error && result.data === EMBEDDING_DIMENSIONS));
             })().catch(() => false);
         }

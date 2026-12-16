@@ -166,6 +166,10 @@ function Sources({ base }: { base: string }) {
         });
     }
 
+    useEffect(() => {
+        if (directory && location.hash.startsWith('#source-')) document.getElementById(location.hash.slice(1))?.scrollIntoView({ block: 'nearest' });
+    }, [directory]);
+
     if (!directory) return error ? <LoadError message={error} retry={() => void action(async () => {})}/> : <Skeleton/>;
     return <>
         <div className="mb-5 flex flex-wrap gap-2">
@@ -192,7 +196,7 @@ function Sources({ base }: { base: string }) {
                     const inProgress = activeJob(source);
                     const label = statusLabel(source);
                     const missingJob = source.job_id && !source.job && ['pending', 'processing'].includes(source.status);
-                    return <article key={source.id} className={`${panel} min-w-0 p-5`}>
+                    return <article key={source.id} id={'source-' + source.id} className={`${panel} min-w-0 p-5`}>
                         <div className="flex items-start justify-between gap-3"><h2 className="break-words font-semibold"><FileText size={16} className="mr-2 inline text-primary"/>{source.title}</h2>
                             <span className="rounded-full bg-muted px-2 py-1 text-xs font-semibold">{label}</span></div>
                         <p className="mt-2 text-sm text-muted-foreground">{types[source.source_type]} · {bots.find(bot => bot.id === source.chatbot_id)?.name ?? 'Chatbot unavailable'}</p>

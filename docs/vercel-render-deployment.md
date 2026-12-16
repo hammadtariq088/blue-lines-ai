@@ -172,3 +172,7 @@ A fresh lockfile audit reported two low, one moderate, and three critical packag
 | `minimatch` 11.0.9 (low) | Root typescript-eslint → @typescript-eslint/typescript-estree → minimatch | 11.0.10 |
 
 These affected the build, lint, and test dependency tree. The post-update full-workspace audit reported zero findings. Continue to check the submitted lockfile in CI and review the Docker image's OS packages separately from the npm dependency audit.
+
+## Phase 8 support rollout
+
+See the [Phase 8 release order and feature gates](phase-8-conversations-crm-analytics.md#release-ordering-and-rollback) before enabling conversations, CRM, analytics, or visitor support. The Render knowledge worker keeps its existing environment and activation procedure.

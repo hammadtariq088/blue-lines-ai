@@ -56,7 +56,7 @@ export function starterDraft(name = 'Website assistant', host = ''): BuilderDraf
             name, description: '', avatar: null, logo: null, primary: '#2459e0', header: '#183978',
             background: '#f5f7fb', assistantBubble: '#ffffff', visitorBubble: '#dbe7ff',
             welcome: 'Hello! How can I help you today?', suggestions: [], placeholder: 'Type your question…',
-            icon: 'message', position: 'right', width: 360, height: 520, radius: 20,
+            icon: 'message', position: 'right', width: 390, height: 520, radius: 20,
             theme: 'light', language: 'en', supportMessage: 'Please contact our team for help.',
             whatsapp: '', email: '', leads: { enabled: false, name: true, email: true, consent: '' },
             privacyUrl: '', showBranding: true, domains: parsed.success ? [parsed.data] : [],

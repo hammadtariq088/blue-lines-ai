@@ -16,6 +16,8 @@ export async function apiFetch(path: string, options: RequestInit = {}) {
         const body = await response.json().catch(() => null);
         const message = response.status === 404 && path.includes('/internal-chat')
             ? 'Private chat is disabled or this record is unavailable.'
+            : response.status === 404 && path.startsWith('/support/')
+            ? 'This support workspace or record is unavailable.'
             : body?.error?.message ?? 'Request failed';
         throw new Error(response.status === 429 && path.includes('/internal-chat')
             ? describeChatError(message, body?.error?.details) : message);

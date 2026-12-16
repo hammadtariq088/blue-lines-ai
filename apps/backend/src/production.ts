@@ -11,6 +11,8 @@ export const productionEnv = z.object({
     PRODUCTION_CRAWL_ENABLED: flag,
     PRODUCTION_HYBRID_RAG_ENABLED: flag,
     PRODUCTION_WIDGET_ENABLED: flag,
+    SUPPORT_WORKSPACE_ENABLED: flag,
+    PRODUCTION_WIDGET_SUPPORT_ENABLED: flag,
     PRODUCTION_WIDGET_ORIGINS: z.string().transform(value => value.split(',').map(item => item.trim()))
         .refine(origins => origins.length <= 100 && origins.every(origin => {
             const url = widgetOrigin(origin);
@@ -25,7 +27,7 @@ export function checkProductionEnv(env: Env, ctx: z.RefinementCtx) {
     const issue = (key: keyof Env, message: string) => ctx.addIssue({ code: 'custom', path: [key], message });
     for (const flag of [
         'PRODUCTION_CHATBOT_MANAGEMENT_ENABLED', 'PRODUCTION_CHAT_TESTING_ENABLED', 'PRODUCTION_KNOWLEDGE_ENABLED',
-        'PRODUCTION_INGESTION_ENABLED', 'PRODUCTION_CRAWL_ENABLED', 'PRODUCTION_HYBRID_RAG_ENABLED', 'PRODUCTION_WIDGET_ENABLED',
+        'PRODUCTION_INGESTION_ENABLED', 'PRODUCTION_CRAWL_ENABLED', 'PRODUCTION_HYBRID_RAG_ENABLED', 'PRODUCTION_WIDGET_ENABLED', 'PRODUCTION_WIDGET_SUPPORT_ENABLED',
     ] as const) {
         if (env[flag] === 'true' && env.NODE_ENV !== 'production') issue(flag, 'Requires production mode');
     }
@@ -51,6 +53,9 @@ export function checkProductionEnv(env: Env, ctx: z.RefinementCtx) {
         if (!features.ingestion) issue('PRODUCTION_CRAWL_ENABLED', 'Requires ingestion');
         require(['KNOWLEDGE_CRAWL_CONTACT']);
     }
+    if (features.widgetSupport && (!features.widget || !features.support)) {
+        issue('PRODUCTION_WIDGET_SUPPORT_ENABLED', 'Requires the production widget and support workspace');
+    }
     if (features.widget) {
         if (!features.rag) issue('PRODUCTION_WIDGET_ENABLED', 'Requires hybrid retrieval for published knowledge');
         require(['PRODUCTION_WIDGET_ORIGINS', 'PRODUCTION_WIDGET_SIGNING_KEY']);
@@ -73,6 +78,8 @@ export function runtimeFeatures(env: Env) {
             crawl: env.PRODUCTION_CRAWL_ENABLED === 'true',
             rag: env.PRODUCTION_HYBRID_RAG_ENABLED === 'true',
             widget: env.PRODUCTION_WIDGET_ENABLED === 'true',
+            support: env.SUPPORT_WORKSPACE_ENABLED === 'true',
+            widgetSupport: env.PRODUCTION_WIDGET_SUPPORT_ENABLED === 'true',
             rpcKey: env.SUPABASE_PRODUCTION_RPC_KEY,
         };
     }
@@ -85,6 +92,8 @@ export function runtimeFeatures(env: Env) {
         crawl: dev && env.KNOWLEDGE_CRAWL_ENABLED === 'true',
         rag: dev && env.KNOWLEDGE_RAG_ENABLED === 'true',
         widget: dev && env.WIDGET_DEV_ENABLED === 'true',
+        support: env.SUPPORT_WORKSPACE_ENABLED === 'true',
+        widgetSupport: false,
         rpcKey: dev ? env.SUPABASE_CHAT_RPC_SERVICE_KEY : undefined,
     };
 }

@@ -23,5 +23,6 @@ COPY --from=build /app/node_modules /app/node_modules
 COPY --from=build /app/apps/backend/package.json .
 COPY --from=build /app/apps/backend/dist dist
 COPY --from=build /app/apps/widget/dist/widget.js /app/apps/widget/dist/widget.js
+COPY --from=build /app/apps/widget/dist/legacy /app/apps/widget/dist/legacy
 USER node
 CMD ["node", "dist/server.js"]

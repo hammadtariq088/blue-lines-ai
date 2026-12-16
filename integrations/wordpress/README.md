@@ -1,8 +1,10 @@
 # Blue Lines AI Chat
 
-Blue Lines Tech · Version 0.1.0 · Text domain `blue-lines-ai-chat`
+Blue Lines Tech · Version 0.2.0 · Text domain `blue-lines-ai-chat`
 
 [Installable plugin ZIP](blue-lines-ai-chat.zip) for WordPress 6.3+ and PHP 7.4+. It loads the existing Blue Lines AI widget from the approved API. Chatbot content, published branding, white-label settings, retrieval, and quotas are managed in the Blue Lines AI dashboard.
+
+Production configuration and coordinated rollback are covered in the [Phase 8 release runbook](../../docs/phase-8-conversations-crm-analytics.md#release-ordering-and-rollback).
 
 ## Install on a disposable WordPress site
 

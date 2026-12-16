@@ -2,7 +2,7 @@
 /**
  * Plugin Name: Blue Lines AI Chat
  * Description: Connects an approved Blue Lines AI chatbot to the front end of your WordPress site.
- * Version: 0.1.0
+ * Version: 0.2.0
  * Author: Blue Lines Tech
  * Text Domain: blue-lines-ai-chat
  * Requires at least: 6.3
@@ -16,7 +16,7 @@ defined( 'ABSPATH' ) || exit;
 require_once __DIR__ . '/widget-release.php';
 
 final class Plugin {
-	const VERSION = '0.1.0';
+	const VERSION = '0.2.0';
 	const OPTION = 'blue_lines_ai_chat';
 	const GROUP = 'blue_lines_ai_chat_settings';
 	const SLUG = 'blue-lines-ai-chat';
@@ -233,12 +233,16 @@ final class Plugin {
 		switch ( $status ) {
 			case 'mock':
 				return __( 'Connected to the development widget in mock mode.', 'blue-lines-ai-chat' );
-			case 'live':
+			case 'production':
+				return __( 'Connected to the production widget.', 'blue-lines-ai-chat' );
+			case 'development_live':
 				return __( 'Connected to the development widget in live test mode.', 'blue-lines-ai-chat' );
+			case 'live':
+				return __( 'Connected to a live widget. The API did not report its runtime mode.', 'blue-lines-ai-chat' );
 			case 'origin':
-				return __( 'The API rejected this website origin. Verify the exact development origin allowlist.', 'blue-lines-ai-chat' );
+				return __( 'The API rejected this website origin. Verify the exact origin allowlist.', 'blue-lines-ai-chat' );
 			case 'unavailable':
-				return __( 'The published widget or development connection endpoint is unavailable. Check the public ID, published domains, and development feature gate.', 'blue-lines-ai-chat' );
+				return __( 'The published widget or connection endpoint is unavailable. Check the public ID, published domains, and runtime feature gate.', 'blue-lines-ai-chat' );
 			case 'version':
 				return __( 'The API returned an unexpected widget contract or CORS header.', 'blue-lines-ai-chat' );
 			case 'asset':
@@ -261,7 +265,7 @@ final class Plugin {
 		$probe = $args;
 		$probe['limit_response_size'] = 1024;
 		$probe['headers']['Content-Type'] = 'application/json';
-		$probe['body'] = wp_json_encode( array( 'botId' => $connection['bot'] ) );
+		$probe['body'] = wp_json_encode( array( 'botId' => $connection['bot'], 'widgetVersion' => Widget_Release::VERSION ) );
 		$response = wp_safe_remote_post( $connection['api'] . '/widget/v1/connection', $probe );
 		if ( is_wp_error( $response ) ) {
 			return 'network';
@@ -290,7 +294,14 @@ final class Plugin {
 			|| ! hash_equals( Widget_Release::INTEGRITY, 'sha256-' . base64_encode( hash( 'sha256', wp_remote_retrieve_body( $asset ), true ) ) ) ) {
 			return 'asset';
 		}
-		return $result['mock'] ? 'mock' : 'live';
+		if ( $result['mock'] ) {
+			return 'mock';
+		}
+		$runtime = $result['runtime'] ?? '';
+		if ( 'production' === $runtime ) {
+			return 'production';
+		}
+		return 'development' === $runtime ? 'development_live' : 'live';
 	}
 
 	private static function require_admin() {

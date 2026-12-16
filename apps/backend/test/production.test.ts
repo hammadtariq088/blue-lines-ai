@@ -19,7 +19,7 @@ describe('production feature activation', () => {
     it('starts with paid features and feature routes disabled and rejects development flags', () => {
         expect(runtimeFeatures(envSchema.parse(base))).toEqual({
             builder: false, testChat: false, knowledge: false, ingestion: false,
-            crawl: false, rag: false, widget: false, rpcKey: undefined,
+            crawl: false, rag: false, widget: false, support: false, widgetSupport: false, rpcKey: undefined,
         });
         for (const name of ['INTERNAL_CHAT_ENABLED', 'KNOWLEDGE_ENABLED', 'KNOWLEDGE_INGESTION_ENABLED',
             'KNOWLEDGE_RAG_ENABLED', 'KNOWLEDGE_CRAWL_ENABLED', 'WIDGET_DEV_ENABLED', 'WIDGET_DEV_LIVE']) {

@@ -6,7 +6,7 @@ import cors from 'cors';
 import { rateLimit } from 'express-rate-limit';
 import { createClient } from '@supabase/supabase-js';
 import { z } from 'zod';
-import { DEFAULT_KNOWLEDGE_MIN_SIMILARITY, privateChatMessage, widgetSettings, WIDGET_ASSET_PATH, WIDGET_VERSION } from '@blue-lines/shared';
+import { DEFAULT_KNOWLEDGE_MIN_SIMILARITY, empty, leadForm, leadSubmission, privateChatMessage, widgetSettings, WIDGET_ASSET_PATH, WIDGET_VERSION } from '@blue-lines/shared';
 import type { Env } from '../env.js';
 import { HttpError } from '../http-error.js';
 import { reportQuotaCheckViolation } from '../chat/constraint-diagnostics.js';
@@ -24,6 +24,7 @@ const root = '/widget/v1';
 type Rpc = (name: string, args?: Record<string, unknown>, signal?: AbortSignal) => Promise<unknown>;
 type Options = {
     origins: string[]; secret: string; provider?: ChatProvider; projectLimit: number; maxOutput: number;
+    support?: boolean; runtime?: 'production' | 'development';
     model: string; inputRate: number; outputRate: number; assetDir?: string;
     retrieve?: (scope: VisitorScope, turn: string) => Retrieve;
 };
@@ -32,9 +33,16 @@ const visitorSchema = z.object({ session: z.uuid(), tenant: z.uuid(), site: z.uu
 const citation = z.object({ id: z.number().int().min(1).max(3), title: z.string().max(180),
     url: z.string().max(1800).nullable(), documentReference: z.number().int().min(1).max(3).optional() });
 const publicBot = z.object({ botId: z.uuid() }).strict();
+const previousWidgetVersion = '0.6.1';
+const connection = publicBot.extend({ widgetVersion: z.enum([WIDGET_VERSION, previousWidgetVersion]).optional() });
 const history = z.object({ widget: widgetSettings, publicId: z.uuid(), messages: z.array(z.object({
-    role: z.enum(['user','assistant']), content: z.string().max(32000), citations: z.array(citation).max(3),
+    id: z.uuid().optional(), role: z.enum(['user','assistant','agent']), content: z.string().max(32000), citations: z.array(citation).max(3),
+    createdAt: z.string().optional(),
 })).max(60) });
+const customerHistory = history.extend({
+    handling: z.enum(['ai','requested','human']), status: z.enum(['open','pending','resolved','closed']), streaming: z.boolean(),
+    leadForm: leadForm.nullable(), leadFormRevision: z.uuid().nullable(), leadSaved: z.boolean(),
+});
 const scopeArgs = (s: VisitorScope) => ({ sid: s.session, tenant: s.tenant, site: s.site, bot: s.bot,
     request_origin: s.origin, uses_live: s.live });
 
@@ -62,17 +70,27 @@ function mockReply(language: string | undefined): ChatProvider {
 export function registerWidget(app: Express, options: Options, rpc: Rpc) {
     const tokens = visitorTokens(options.secret);
     const live = Boolean(options.provider);
+    const support = Boolean(options.support && live);
+    const widgetSupport = (scope: VisitorScope, operation: string, payload = {}, signal?: AbortSignal) =>
+        rpc('support_widget', { ...scopeArgs(scope), operation, payload }, signal);
+    const sendState = (res: Response, data: unknown) => {
+        res.set({ 'Content-Type': 'text/event-stream; charset=utf-8', 'X-Accel-Buffering': 'no' });
+        res.end(`event: done\ndata: ${JSON.stringify(data)}\n\n`);
+    };
     if (options.assetDir) {
-        app.get(WIDGET_ASSET_PATH, cors({ origin: options.origins, methods: ['GET', 'HEAD'] }), (_req, res, next) => {
-            res.vary('Origin');
-            res.set({ 'Cross-Origin-Resource-Policy': 'cross-origin', 'Cache-Control': 'public, max-age=31536000, immutable' });
-            res.sendFile('widget.js', { root: options.assetDir!, cacheControl: false }, error => {
-                if (error) {
-                    if (!res.headersSent) res.setHeader('Cache-Control', 'no-store');
-                    next(new HttpError(404, 'Build the widget assets first'));
-                }
+        for (const [path, file] of [[WIDGET_ASSET_PATH, 'widget.js'],
+            [`/widget/assets/${previousWidgetVersion}/widget.js`, `legacy/${previousWidgetVersion}.js`]]) {
+            app.get(path, cors({ origin: options.origins, methods: ['GET', 'HEAD'] }), (_req, res, next) => {
+                res.vary('Origin');
+                res.set({ 'Cross-Origin-Resource-Policy': 'cross-origin', 'Cache-Control': 'public, max-age=31536000, immutable' });
+                res.sendFile(file, { root: options.assetDir!, cacheControl: false }, error => {
+                    if (error) {
+                        if (!res.headersSent) res.setHeader('Cache-Control', 'no-store');
+                        next(new HttpError(404, 'Build the widget assets first'));
+                    }
+                });
             });
-        });
+        }
     }
     app.use(root, (req, res, next) => {
         const origin = req.get('Origin');
@@ -85,10 +103,10 @@ export function registerWidget(app: Express, options: Options, rpc: Rpc) {
     express.json({ limit: '8kb', inflate: false }));
 
     app.post(root + '/connection', async (req, res) => {
-        const { botId } = publicBot.parse(req.body);
+        const { botId, widgetVersion } = connection.parse(req.body);
         const origin = req.get('Origin')!;
         normalizeConfig(await rpc('widget_connection_status', { public_id: botId, host: widgetOrigin(origin)!.hostname }), origin);
-        res.json({ publicId: botId, widgetVersion: WIDGET_VERSION, mock: !live });
+        res.json({ publicId: botId, widgetVersion: widgetVersion ?? (options.runtime ? previousWidgetVersion : WIDGET_VERSION), mock: !live, ...(options.runtime ? { runtime: options.runtime } : {}) });
     });
 
     app.post(root + '/init', async (req, res) => {
@@ -100,7 +118,24 @@ export function registerWidget(app: Express, options: Options, rpc: Rpc) {
         if (!stored.success) throw new HttpError(404, 'Published widget is not available');
         const { widget, ...scope } = stored.data;
         if (scope.publicId !== botId || scope.origin !== origin || scope.live !== live) throw new HttpError(404, 'Published widget is not available');
+        if (support) {
+            await widgetSupport(scope, 'enable_resume');
+            const state = customerHistory.parse(await widgetSupport(scope, 'history'));
+            res.json({ ...state, publicId: botId, token: tokens.issue(scope), resume: tokens.issue(scope, Date.now(), true),
+                widget: normalizeConfig(widget, origin), support: true, mock: !live });
+            return;
+        }
         res.json({ publicId: botId, token: tokens.issue(scope), widget: normalizeConfig(widget, origin), messages: [], mock: !live });
+    });
+
+    if (support) app.post(root + '/resume', async (req, res) => {
+        empty.parse(req.body);
+        const raw = /^Bearer ([^\s]+)$/.exec(req.get('Authorization') ?? '')?.[1];
+        const scope = raw && tokens.verify(raw, req.get('Origin')!, live, Date.now(), true);
+        if (!scope) throw new HttpError(401, 'Visitor session is missing or expired');
+        const result = z.object({ publicId: z.uuid() }).parse(await widgetSupport(scope, 'resume'));
+        if (result.publicId !== scope.publicId) throw new HttpError(404, 'Visitor session unavailable');
+        res.json({ ...result, token: tokens.issue(scope) });
     });
 
     app.use(root, (req, res, next) => {
@@ -114,28 +149,72 @@ export function registerWidget(app: Express, options: Options, rpc: Rpc) {
 
     app.get(root + '/session', async (_req, res) => {
         const s = visitor(res);
-        const result = history.parse(await rpc('widget_session', { ...scopeArgs(s), action: 'history' }));
+        const result = support
+            ? customerHistory.parse(await widgetSupport(s, 'history'))
+            : history.parse(await rpc('widget_session', { ...scopeArgs(s), action: 'history' }));
         if (result.publicId !== s.publicId) throw new HttpError(404, 'Visitor session unavailable');
-        res.json({ publicId: result.publicId, widget: normalizeConfig(result.widget, s.origin), messages: result.messages, mock: !live });
+        res.json({ ...result, publicId: result.publicId, widget: normalizeConfig(result.widget, s.origin),
+            messages: result.messages, mock: !live, ...(support ? { support: true } : {}) });
     });
     app.delete(root + '/session', async (_req, res) => {
-        await rpc('widget_session', { ...scopeArgs(visitor(res)), action: 'close' });
+        if (support) await widgetSupport(visitor(res), 'close');
+        else await rpc('widget_session', { ...scopeArgs(visitor(res)), action: 'close' });
         res.status(204).end();
     });
+    if (support) {
+        app.post(root + '/handover', async (req, res) => {
+            empty.parse(req.body);
+            res.json(await widgetSupport(visitor(res), 'request'));
+        });
+        app.post(root + '/lead', async (req, res) => {
+            res.json(await widgetSupport(visitor(res), 'lead', leadSubmission.parse(req.body)));
+        });
+    }
     app.post(root + '/messages', async (req, res) => {
         const { message } = privateChatMessage.parse(req.body);
         const scope = visitor(res);
         const args = scopeArgs(scope);
         const disconnect = new AbortController();
         res.once('close', () => disconnect.abort());
-        const data = reservationSchema.safeParse(await rpc('widget_begin', { ...args, message,
-            fingerprint: tokens.fingerprint(req.ip ?? 'unknown'), output_limit: options.maxOutput, project_limit: options.projectLimit }));
+        const fingerprint = tokens.fingerprint(req.ip ?? 'unknown');
+        const raw = support
+            ? await widgetSupport(scope, 'begin', { message, fingerprint, outputLimit: options.maxOutput, projectLimit: options.projectLimit })
+            : await rpc('widget_begin', { ...args, message, fingerprint, output_limit: options.maxOutput, project_limit: options.projectLimit });
+        const state = z.object({ handling: z.enum(['requested','human']).optional(), limit: z.boolean().optional(),
+            revision: z.number().int().optional() }).parse(raw);
+        if (support && state.limit) throw new HttpError(429, 'Chat limit reached');
+        if (support && state.handling) { sendState(res, { handling: state.handling }); return; }
+        const data = reservationSchema.safeParse(raw);
         if (!data.success) throw new HttpError(503, 'Published assistant unavailable');
         const { turn, business, settings, history: prior } = data.data;
         const deadline = AbortSignal.timeout(30_000);
-        const signal = AbortSignal.any([deadline, disconnect.signal]);
-        const finish = (result: string, answer: string | null, usage: unknown) =>
-            rpc('widget_finish', { ...args, turn, result, answer, usage });
+        const handoff = new AbortController();
+        const signal = AbortSignal.any([deadline, disconnect.signal, handoff.signal]);
+        const guardTurn = async () => {
+            if (!support) return;
+            const result = z.object({ active: z.boolean() }).parse(
+                await widgetSupport(scope, 'guard', { revision: state.revision }, signal));
+            if (!result.active) handoff.abort();
+            signal.throwIfAborted();
+        };
+        const watch = async () => {
+            try {
+                while (!signal.aborted) {
+                    await delay(1500, undefined, { signal });
+                    await guardTurn();
+                }
+            } catch {
+                if (!signal.aborted) handoff.abort();
+            }
+        };
+        const finish = async (result: string, answer: string | null, usage: unknown, fallback?: boolean) => {
+            if (!support) {
+                await rpc('widget_finish', { ...args, turn, result, answer, usage });
+                return true;
+            }
+            const final = await widgetSupport(scope, 'finish', { turn, revision: state.revision, result, answer, usage, fallback });
+            return z.object({ accepted: z.boolean() }).parse(final).accepted;
+        };
         const send = async (event: string, payload: unknown) => {
             signal.throwIfAborted();
             if (!res.write(`event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`)) await once(res, 'drain', { signal });
@@ -148,20 +227,24 @@ export function registerWidget(app: Express, options: Options, rpc: Rpc) {
             res.set({ 'Content-Type': 'text/event-stream; charset=utf-8', 'X-Accel-Buffering': 'no', 'Cache-Control': 'no-store, no-transform' });
             res.flushHeaders();
             await send('ready', {});
+            await guardTurn();
             const social = conversationalReply(message);
+            if (support) void watch();
             const evidence = !social && options.retrieve ? await options.retrieve(scope, turn)(
                 { tenant: scope.tenant, site: scope.site, bot: scope.bot, actor: scope.session, thread: scope.session, turn }, message, signal, prior,
             ) : undefined;
             const answer = social ?? ((evidence || options.provider) && !evidence?.citations.length
                 ? noKnowledgeReply(message, settings) : undefined);
             if (answer) {
-                await finish('completed', answer, metering);
+                const accepted = await finish('completed', answer, metering, social ? undefined : true);
                 saved = true;
+                if (!accepted) handoff.abort();
                 await send('delta', { text: answer });
                 await send('done', { citations: [] });
                 return;
             }
             const guard = privateOutputGuard([privatePolicy, settings.instructions], text => send('delta', { text }));
+            await guardTurn();
             metering = { model: options.model };
             const result = await streamReply(options.provider ?? mockReply(settings.language), {
                 instructions: buildInstructions(business, settings.instructions, settings.contact, settings) + '\n' + (evidence?.instructions ?? ''),
@@ -170,14 +253,20 @@ export function registerWidget(app: Express, options: Options, rpc: Rpc) {
             }, signal, guard.push);
             metering = estimateUsage(result.usage, options.model, options.inputRate, options.outputRate);
             const citations = evidence?.citations ?? [];
-            await finish('completed', result.answer, { ...metering, citations });
+            const accepted = await finish('completed', result.answer, { ...metering, citations }, false);
             saved = true;
+            if (!accepted) {
+                handoff.abort();
+                signal.throwIfAborted();
+            }
             await guard.flush();
             await send('done', { citations, limited: result.limited });
         } catch {
-            if (!saved) await finish(disconnect.signal.aborted ? 'cancelled' : deadline.aborted ? 'timeout' : 'failed', null, metering).catch(() => {});
-            if (!res.destroyed && res.headersSent) res.write('event: error\ndata: {}\n\n');
-        } finally { res.end(); }
+            if (!saved) await finish(disconnect.signal.aborted || handoff.signal.aborted ? 'cancelled' : deadline.aborted ? 'timeout' : 'failed',
+                null, metering).catch(() => {});
+            if (!res.destroyed && res.headersSent) res.write(handoff.signal.aborted
+                ? 'event: done\ndata: {"interrupted":true}\n\n' : 'event: error\ndata: {}\n\n');
+        } finally { disconnect.abort(); res.end(); }
     });
     app.use(root, (_req, _res, next) => next(new HttpError(404, 'Widget route not found')));
 }
@@ -212,6 +301,7 @@ function createWidget(env: Env, key: string, origins: string[], secret: string, 
         const { data, error } = await (signal ? query.abortSignal(signal) : query);
         if (error) {
             reportQuotaCheckViolation(name, error);
+            if (error.code === '22023') throw new HttpError(400, 'Check the submitted fields and try again');
             if (error.code === '54000') throw new HttpError(429, 'Chat limit reached');
             if (error.code === '55P03') throw new HttpError(409, 'A reply is already running');
             if (error.code === 'P0002') throw new HttpError(404, 'Widget or session unavailable');
@@ -221,7 +311,8 @@ function createWidget(env: Env, key: string, origins: string[], secret: string, 
     };
     const projectLimit = env.OPENAI_DAILY_TOKEN_BUDGET ?? 200000;
     return (app: Express) => registerWidget(app, {
-        origins, secret, provider,
+        origins, secret, provider, support: runtimeFeatures(env).widgetSupport,
+        runtime: env.NODE_ENV === 'production' ? 'production' : 'development',
         assetDir: resolve(env.WIDGET_ASSET_DIR ?? '../widget/dist'), projectLimit, maxOutput: env.OPENAI_MAX_OUTPUT_TOKENS ?? 512,
         model: provider ? env.OPENAI_CHAT_MODEL! : 'local-mock', inputRate: env.OPENAI_INPUT_USD_PER_MILLION ?? 0,
         outputRate: env.OPENAI_OUTPUT_USD_PER_MILLION ?? 0,
