@@ -96,3 +96,43 @@ test('transport never resends a failed request and rejects cross-bot resume toke
     assert.equal(calls.length, 3);
     assert.equal(calls[2][1].headers.get('Authorization'), 'Bearer test-token');
 });
+
+test('product cards show precise amounts and ignore external product images', () => {
+    const doc = { ...fakeDocument(), defaultView: { location: new URL('https://store.example.com') } };
+    const result = productCards(doc, [{ id: 42, title: '<b>Fixture product</b>', price: '15.25', maxPrice: '15.25',
+        sale: '15.25', regular: '20.00', currency: 'PKR', url: 'https://store.example.com/item', image: 'https://other.example.com/item.jpg' }]);
+    assert.match(JSON.stringify(result), /PKR 15\.25/);
+    assert.match(JSON.stringify(result), /20\.00/);
+    assert.doesNotMatch(JSON.stringify(result), /other\.example\.com|"tag":"b"/);
+});
+
+test('cart requires a current chatbot check and uses the same store session and Woo nonce', async () => {
+    const { cartActions } = await import('../src/commerce.js');
+    const base = 'https://store.example.com';
+    const script = { ownerDocument: { defaultView: { location: new URL(base) } },
+        dataset: { blaiCartApi: base + '/cart-api', blaiCartAdd: base + '/cart-add', blaiWpNonce: 'fixture-wp' } };
+    const original = globalThis.fetch;
+    const calls = [];
+    globalThis.fetch = async (url, init) => {
+        calls.push([url, { nonce: init.headers.get('Nonce'), wp: init.headers.get('X-WP-Nonce'),
+            credentials: init.credentials, method: init.method, body: init.body }]);
+        if (!init.method) return new globalThis.Response('{}', { headers: { Nonce: 'fixture-woo' } });
+        return globalThis.Response.json({ items: [{ id: 52 }] });
+    };
+    const checks = [];
+    try {
+        const cart = cartActions(script, async input => { checks.push(input); });
+        const selected = { id: 52, attrs: [{ attribute: 'pa_size', value: 'small' }] };
+        const pending = cart.add(42, 2, selected);
+        assert.equal(await cart.add(42, 2, selected), false);
+        assert.equal(await pending, true);
+        assert.deepEqual(checks, [{ id: 42, variation: 52 }]);
+        assert.deepEqual(calls, [
+            [base + '/cart-api', { nonce: null, wp: 'fixture-wp', credentials: 'same-origin', method: undefined, body: undefined }],
+            [base + '/cart-add', { nonce: 'fixture-woo', wp: 'fixture-wp', credentials: 'same-origin', method: 'POST',
+                body: JSON.stringify({ id: 52, quantity: 2, variation: selected.attrs }) }],
+        ]);
+        assert.equal(cartActions({ ...script, dataset: { ...script.dataset, blaiCartAdd: 'https://other.example.com/cart' } },
+            async () => {}).supported, false);
+    } finally { globalThis.fetch = original; }
+});

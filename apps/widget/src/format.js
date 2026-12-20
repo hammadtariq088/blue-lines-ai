@@ -82,16 +82,78 @@ export function sourceLinks(doc, rows, label) {
     return list;
 }
 
-// Rendering-only extension point. Never interpret model-authored HTML as a card.
-export function productCards(doc, rows) {
+export function productCards(doc, rows, cart, track) {
     const cards = el(doc, 'div', undefined, 'products');
     for (const row of Array.isArray(rows) ? rows.slice(0, 3) : []) {
         if (!row || typeof row.title !== 'string') continue;
         const card = el(doc, 'article');
         const title = row.title.slice(0, 120);
         const url = safeLink(row.url);
-        card.append(url ? link(doc, title, url) : el(doc, 'strong', title));
+        const local = raw => {
+            const href = safeLink(raw);
+            return href && new URL(href).origin === doc.defaultView.location.origin ? href : undefined;
+        };
+        const imageUrl = row.image && local(row.image);
+        if (imageUrl) {
+            const image = el(doc, 'img');
+            image.alt = '';
+            image.src = imageUrl;
+            image.loading = 'lazy';
+            image.referrerPolicy = 'no-referrer';
+            card.append(image);
+        }
+        const name = url ? link(doc, title, url) : el(doc, 'strong', title);
+        if (url && track) name.addEventListener('click', () => track('click', row.id));
+        card.append(name);
         if (typeof row.description === 'string') card.append(el(doc, 'p', row.description.slice(0, 240)));
+        const money = value => typeof value === 'string' && /^\d{1,16}(?:\.\d{1,8})?$/.test(value);
+        if (/^[A-Z]{3}$/.test(row.currency) && money(row.price)) {
+            const range = money(row.maxPrice) && row.price !== row.maxPrice;
+            const price = el(doc, 'p', row.currency + ' ' + row.price + (range ? ' – ' + row.maxPrice : ''));
+            if (!range && row.sale === row.price && money(row.regular) && row.regular !== row.price)
+                price.append(doc.createTextNode(' '), el(doc, 'del', row.regular));
+            card.append(price);
+        }
+        if (Array.isArray(row.attributes) && row.attributes.length) card.append(el(doc, 'p', row.attributes.slice(0, 5).join(' · ').slice(0, 300)));
+        if (typeof row.available === 'boolean') card.append(el(doc, 'p', row.available ? (row.backorder ? 'Backorder' : 'Check options on store') : 'Unavailable'));
+        const choices = Array.isArray(row.choices) ? row.choices.slice(0, 12) : [];
+        if (cart?.supported && local(row.url) && row.available && (row.type === 'simple' && row.purchasable || choices.length)) {
+            const selection = el(doc, 'select');
+            if (choices.length) {
+                const optionLabel = el(doc, 'label', 'Variation ');
+                selection.append(el(doc, 'option', 'Choose an option'));
+                choices.forEach((choice, i) => {
+                    const option = el(doc, 'option', String(choice.label).slice(0, 160) + (money(choice.price) ? ' · ' + choice.price : ''));
+                    option.value = String(i);
+                    selection.append(option);
+                });
+                optionLabel.append(selection);
+                card.append(optionLabel);
+            }
+            const label = el(doc, 'label', 'Quantity ');
+            const quantity = el(doc, 'input');
+            quantity.type = 'number'; quantity.min = '1'; quantity.max = '99'; quantity.value = '1';
+            label.append(quantity);
+            const add = el(doc, 'button', 'Add to cart');
+            add.type = 'button';
+            const status = el(doc, 'p');
+            status.setAttribute('role','status');
+            add.addEventListener('click', async () => {
+                if (add.disabled || !quantity.reportValidity()) return;
+                const choice = choices[selection.value];
+                if (choices.length && !choice) { selection.focus(); return; }
+                add.disabled = true;
+                status.textContent = '';
+                try {
+                    const ok = await cart.add(row.id, Number(quantity.value), choice);
+                    status.textContent = ok ? 'Added to cart' : 'Check your cart before trying again.';
+                    if (ok) track?.('add', row.id);
+                    const cartLink = cart.link('cart');
+                    if (cartLink) status.append(doc.createTextNode(' '), cartLink);
+                } catch { status.textContent = 'Check your cart before trying again.'; }
+            });
+            card.append(label, add, status);
+        }
         cards.append(card);
     }
     return cards;

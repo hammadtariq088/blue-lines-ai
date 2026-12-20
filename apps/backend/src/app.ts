@@ -1,3 +1,4 @@
+import { registerWooManagement, registerWooWebhooks } from "./woocommerce/routes.js";
 import express, { type Request, type Response, type NextFunction } from 'express';
 import cors from 'cors';
 import helmet from 'helmet';
@@ -31,6 +32,7 @@ export function createApp(env: Env, authenticate?: Authenticator, configureInter
     if (env.NODE_ENV === 'production') app.set('trust proxy', env.RENDER_TRUST_PROXY_HOPS ?? 0);
     app.use((_req, res, next) => { res.locals.requestId = randomUUID(); res.setHeader('X-Request-ID', res.locals.requestId); next(); });
     app.use(helmet());
+    registerWooWebhooks(app, env);
     if (env.NODE_ENV !== 'production' || runtimeFeatures(env).widget) configureWidget?.(app);
     app.use(cors({ origin(origin, cb) {
             if (!origin || env.CORS_ORIGINS.includes(origin))
@@ -139,6 +141,7 @@ export function createApp(env: Env, authenticate?: Authenticator, configureInter
         res.status(204).end();
     });
     if (runtimeFeatures(env).support) registerSupport(app);
+    registerWooManagement(app, env);
     configureInternalChat?.(app);
     app.use((_req, _res, next) => next(new HttpError(404, 'Not found')));
     app.use((error: unknown, _req: Request, res: Response, _next: NextFunction) => {

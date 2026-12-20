@@ -3,6 +3,7 @@ import { widgetColors, widgetContrast } from '../../../packages/shared/src/widge
 import { el, markdown, productCards, safeLink, sourceLinks } from './format.js';
 import { httpTransport } from './transport.js';
 import { demoTransport } from './demo-data.js';
+import { cartActions } from './commerce.js';
 import { widgetRegistry } from './registry.js';
 import { words } from './strings.js';
 
@@ -55,6 +56,8 @@ function titleCopy(node, label) {
 
 function mount(script, registry, key, transport, languageHint) {
     const doc = script.ownerDocument;
+    const cart = cartActions(script, transport.shoppingCartCheck);
+    let shoppingReply;
     const host = el(doc, 'blai-chat-widget');
     const device = script.dataset.blaiDevice;
     if (device === 'desktop' || device === 'mobile') host.dataset.blaiDevice = device;
@@ -415,7 +418,15 @@ function mount(script, registry, key, transport, languageHint) {
             suggestions.append(button);
         }
         if (!result.messages.length && !terminal()) list.append(suggestions);
-        for (const row of result.messages.slice(-60)) bubble(row.role, row.content, row.citations, undefined, row.createdAt);
+        const reply = shoppingReply && result.messages.filter(row => row.role === 'assistant' && row.content === shoppingReply.answer).at(-1);
+        for (const row of result.messages.slice(-60)) {
+            const body = bubble(row.role, row.content, row.citations, undefined, row.createdAt);
+            if (row.role === 'assistant' && shoppingReply && row.content === shoppingReply.answer &&
+                (shoppingReply.id ? shoppingReply.id === row.id : row === reply) && Date.now() < shoppingReply.expires) {
+                shoppingReply.id = row.id;
+                body.append(shoppingReply.content);
+            }
+        }
         messagesKey = JSON.stringify(result.messages.map(row => row.id ?? [row.role, row.content]));
     }
     function updateHistory(result) {
@@ -457,6 +468,7 @@ function mount(script, registry, key, transport, languageHint) {
         busyState(true);
         const signal = AbortSignal.timeout(10000);
         try {
+            shoppingReply = undefined;
             apply(await (resetHistory ? transport.reset(signal) : transport.open(signal)));
             status('');
         } catch (error) {
@@ -503,7 +515,42 @@ function mount(script, registry, key, transport, languageHint) {
             } else if (response) {
                 response.replaceChildren(markdown(doc, output));
                 addSources(response, done.citations);
-                if (done.products?.length) response.append(productCards(doc, done.products));
+                const action = done.commerce?.action;
+                const content = el(doc, 'div');
+                const track = (kind, product) => {
+                    if (done.analytics?.turn) void transport.shoppingInteraction({ kind, turn: done.analytics.turn, product },
+                        AbortSignal.timeout(5000)).catch(() => {});
+                };
+                if (Array.isArray(done.products) && done.products.length)
+                    content.append(productCards(doc, done.products, action === 'products' ? cart : undefined, track));
+                const commerceLink = cart.link(action);
+                if (commerceLink) {
+                    if (action === 'checkout') commerceLink.addEventListener('click', () => track('checkout'));
+                    content.append(commerceLink);
+                }
+                if (done.analytics && transport.shoppingConsent) {
+                    const label = el(doc, 'label', ' Share shopping activity for this chat');
+                    const consent = el(doc, 'input');
+                    consent.type = 'checkbox';
+                    consent.checked = done.analytics.enabled === true;
+                    consent.addEventListener('change', async () => {
+                        consent.disabled = true;
+                        try {
+                            const result = await transport.shoppingConsent(consent.checked, AbortSignal.timeout(5000));
+                            done.analytics.enabled = result.enabled === true;
+                            if (!done.analytics.enabled) done.analytics.turn = undefined;
+                        } catch { status(locale.error); }
+                        consent.checked = done.analytics.enabled;
+                        consent.disabled = false;
+                    });
+                    label.prepend(consent);
+                    content.append(label);
+                }
+                if (content.childNodes.length) {
+                    shoppingReply = { answer: output, content, expires: Date.now() + 300000 };
+                    response.append(content);
+                    if (done.products?.length) track('display');
+                }
                 status(locale.answered);
             }
         } catch (error) {

@@ -1,5 +1,5 @@
 // Browser-safe presentation primitives shared by the preview and embed.
-export const WIDGET_VERSION = '0.7.0';
+export const WIDGET_VERSION = '0.8.0';
 export const WIDGET_ASSET_PATH = `/widget/assets/${WIDGET_VERSION}/widget.js`;
 
 export function widgetColors(widget: { background: string; assistantBubble: string; visitorBubble: string }, dark: boolean) {

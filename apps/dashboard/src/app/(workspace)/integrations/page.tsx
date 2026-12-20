@@ -1,5 +1,5 @@
-import { FutureModule } from '@/components/future-module';
+import { WooCommerce } from '@/components/woocommerce';
 
 export default function Page() {
-    return <FutureModule module="integrations"/>;
+    return <WooCommerce/>;
 }

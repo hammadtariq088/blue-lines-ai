@@ -1,6 +1,6 @@
 # Blue Lines AI Chat
 
-Blue Lines Tech · Version 0.2.0 · Text domain `blue-lines-ai-chat`
+Blue Lines Tech · Version 0.3.0 · Text domain `blue-lines-ai-chat`
 
 [Installable plugin ZIP](blue-lines-ai-chat.zip) for WordPress 6.3+ and PHP 7.4+. It loads the existing Blue Lines AI widget from the approved API. Chatbot content, published branding, white-label settings, retrieval, and quotas are managed in the Blue Lines AI dashboard.
 
@@ -67,3 +67,9 @@ php integrations/wordpress/tests/bootstrap.php "$WP_FIXTURE" remove
 The fixture exercises WordPress roles, nonces, options, public enqueue and the safe HTTP call contract with local responses. It blocks outbound requests. To exercise WooCommerce and Elementor, extract their plugin ZIPs into the fixture's plugin directory before `install`. [WordPress safe HTTP API](https://developer.wordpress.org/reference/functions/wp_safe_remote_post/) · [SQLite integration](https://wordpress.org/plugins/sqlite-database-integration/)
 
 For manual browser acceptance, save and approve the connection against the private mock API. Open a published Gutenberg page and a published Elementor page. Verify one launcher and open it to check branding. Reload with a matching manual embed present and inspect that only one launcher mounts. Check selected and excluded pages, including a page on both lists. Narrow the viewport below 768 pixels and verify each device setting. Check the Shop, a single product, cart, checkout and account with the WooCommerce flag on and off. In DevTools, verify that the asset loads with the pinned digest and that a mock conversation opens. Send an English, Urdu and Roman Urdu greeting. Deactivate and reload an uncached page to confirm the launcher disappears. Uninstall and verify that the dashboard still contains the published chatbot.
+
+## WooCommerce shopping
+
+Version 0.3.0 includes the 0.8.0 widget contract. With WooCommerce active, enable **Shopping actions** in the plugin after the dashboard connection, chatbot assignment, and relevant server flags are approved. Cart actions use the store’s existing same-origin WooCommerce session and Store API nonce. Shoppers use the store’s cart, checkout and account pages. Keep authenticated WordPress pages and Store API cart responses out of shared caches. If WooCommerce is inactive or the widget is installed without this plugin, the product links still work.
+
+See the [Phase 9 activation and rollback procedure](../../docs/phase-9-woocommerce-integration.md).

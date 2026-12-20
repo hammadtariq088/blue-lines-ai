@@ -60,7 +60,7 @@ export function httpTransport(base, botId, storage, fetcher = fetch) {
         if (credential && path !== '/init') headers.set('Authorization', 'Bearer ' + credential);
         if (payload) headers.set('Content-Type', 'application/json');
         const response = await fetcher(base + apiPrefix + path, { method, signal, headers, body: payload ? JSON.stringify(payload) : undefined,
-            credentials: 'omit', cache: 'no-store', redirect: 'error' });
+            credentials: 'omit', cache: 'no-store', redirect: 'error', keepalive: path === '/shopping-interaction' });
         if (retry && resume && path !== '/init' && path !== '/resume' && response.status === 401) {
             const renewed = await request('/resume', 'POST', signal, {}, false);
             const data = await renewed.json();
@@ -89,6 +89,11 @@ export function httpTransport(base, botId, storage, fetcher = fetch) {
     }
     return {
         history,
+        async shoppingCartCheck(payload, signal) { await request('/shopping-cart-check', 'POST', signal, payload); },
+        async shoppingConsent(enabled, signal) {
+            return (await request('/shopping-consent', 'POST', signal, { enabled })).json();
+        },
+        async shoppingInteraction(payload, signal) { await request('/shopping-interaction', 'POST', signal, payload); },
         async handover(signal) { return (await request('/handover', 'POST', signal, {})).json(); },
         async lead(payload, signal) { return (await request('/lead', 'POST', signal, payload)).json(); },
         async open(signal) {

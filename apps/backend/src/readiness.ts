@@ -26,6 +26,10 @@ export function databaseReadiness(env: Env) {
                     const support = await db.rpc('support_readiness');
                     if (support.error || support.data !== true) return false;
                 }
+                if (env.WOOCOMMERCE_MANAGEMENT_ENABLED === 'true' || env.WOOCOMMERCE_SYNC_ENABLED === 'true') {
+                    const woo = await db.rpc('woo_readiness');
+                    if (woo.error || woo.data !== true) return false;
+                }
                 return results.every(result => !result || (!result.error && result.data === EMBEDDING_DIMENSIONS));
             })().catch(() => false);
         }

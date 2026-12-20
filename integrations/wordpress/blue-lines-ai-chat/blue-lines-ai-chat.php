@@ -2,7 +2,7 @@
 /**
  * Plugin Name: Blue Lines AI Chat
  * Description: Connects an approved Blue Lines AI chatbot to the front end of your WordPress site.
- * Version: 0.2.0
+ * Version: 0.3.0
  * Author: Blue Lines Tech
  * Text Domain: blue-lines-ai-chat
  * Requires at least: 6.3
@@ -16,7 +16,7 @@ defined( 'ABSPATH' ) || exit;
 require_once __DIR__ . '/widget-release.php';
 
 final class Plugin {
-	const VERSION = '0.2.0';
+	const VERSION = '0.3.0';
 	const OPTION = 'blue_lines_ai_chat';
 	const GROUP = 'blue_lines_ai_chat_settings';
 	const SLUG = 'blue-lines-ai-chat';
@@ -42,7 +42,7 @@ final class Plugin {
 	private static function defaults() {
 		return array(
 			'enabled' => false, 'api' => '', 'bot' => '', 'dashboard' => '', 'approval' => '',
-			'selection' => 'all', 'include' => array(), 'exclude' => array(), 'device' => 'all', 'woocommerce' => true,
+			'selection' => 'all', 'include' => array(), 'exclude' => array(), 'device' => 'all', 'woocommerce' => true, 'shopping' => false,
 		);
 	}
 
@@ -152,6 +152,7 @@ final class Plugin {
 		$settings['device'] = in_array( $input['device'] ?? '', array( 'desktop', 'mobile' ), true ) ? $input['device'] : 'all';
 		$settings['include'] = self::page_ids( $input['include'] ?? array() );
 		$settings['exclude'] = self::page_ids( $input['exclude'] ?? array() );
+		$settings['shopping'] = ( $input['shopping'] ?? '' ) === '1';
 		$settings['woocommerce'] = ( $input['woocommerce'] ?? '' ) === '1';
 		$connection = self::connection( $settings );
 		$previous = self::settings();
@@ -208,6 +209,18 @@ final class Plugin {
 		self::$embed = array(
 			'src' => $connection['api'] . Widget_Release::ASSET_PATH, 'bot' => $connection['bot'], 'device' => $settings['device'],
 		);
+		if ( true === $settings['shopping'] && function_exists( 'wc_get_cart_url' ) ) {
+			self::$embed['shopping'] = array(
+				'data-blai-cart-api' => rest_url( 'wc/store/v1/cart' ),
+				'data-blai-cart-add' => rest_url( 'wc/store/v1/cart/add-item' ),
+				'data-blai-cart' => wc_get_cart_url(),
+				'data-blai-checkout' => wc_get_checkout_url(),
+				'data-blai-orders' => wc_get_account_endpoint_url( 'orders' ),
+			);
+			if ( is_user_logged_in() ) {
+				self::$embed['shopping']['data-blai-wp-nonce'] = wp_create_nonce( 'wp_rest' );
+			}
+		}
 		wp_enqueue_script( self::SCRIPT, self::$embed['src'], array(), null, array( 'strategy' => 'async', 'in_footer' => true ) );
 	}
 
@@ -216,6 +229,9 @@ final class Plugin {
 			&& ( $attributes['src'] ?? '' ) === self::$embed['src'] ) {
 			$attributes['data-blai-bot'] = self::$embed['bot'];
 			$attributes['integrity'] = Widget_Release::INTEGRITY;
+			foreach ( self::$embed['shopping'] ?? array() as $name => $value ) {
+				$attributes[ $name ] = $value;
+			}
 			$attributes['crossorigin'] = 'anonymous';
 			if ( in_array( self::$embed['device'], array( 'desktop', 'mobile' ), true ) ) {
 				$attributes['data-blai-device'] = self::$embed['device'];
@@ -416,6 +432,8 @@ final class Plugin {
 						</select></td></tr>
 					<tr><th scope="row"><?php esc_html_e( 'WooCommerce', 'blue-lines-ai-chat' ); ?></th>
 						<td><label><input type="checkbox" name="blue_lines_ai_chat[woocommerce]" value="1" <?php checked( $settings['woocommerce'], true ); ?>> <?php esc_html_e( 'Include store, product, cart, checkout, and account views covered by the page rules', 'blue-lines-ai-chat' ); ?></label></td></tr>
+					<tr><th scope="row"><?php esc_html_e( 'Shopping actions', 'blue-lines-ai-chat' ); ?></th>
+						<td><label><input type="checkbox" name="blue_lines_ai_chat[shopping]" value="1" <?php checked( $settings['shopping'], true ); ?>> <?php esc_html_e( 'Allow enabled chatbots to open this store’s cart or account and add simple products after a visitor clicks Add to cart', 'blue-lines-ai-chat' ); ?></label></td></tr>
 				</table>
 				<?php submit_button(); ?>
 			</form>

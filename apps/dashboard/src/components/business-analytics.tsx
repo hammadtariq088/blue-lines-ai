@@ -7,6 +7,7 @@ import { leadStages } from '@blue-lines/shared';
 import { LoadError, PageHeading, panel } from './dashboard-ui';
 import { botOptions, caption, display, inputStyle, query, quiet, Select, StaffScope, type SocketScope, useStaffData } from './support-common';
 import { utcRange } from '@/lib/analytics-dates';
+import { useWorkspace } from './workspace-context';
 import { Button } from './ui/button';
 
 type ChartRow = Record<string, string | number | null>;
@@ -38,6 +39,7 @@ export function BusinessAnalytics() {
     </>;
 }
 function AnalyticsView({ base, website, config }: SocketScope) {
+    const { organizationId } = useWorkspace();
     const [tab, setTab] = useState('business');
     const [bot, setBot] = useState('');
     const usageBot = useSearchParams().get('usage');
@@ -54,6 +56,8 @@ function AnalyticsView({ base, website, config }: SocketScope) {
     const suffix = query({ website, bot, ...range });
     const business = useStaffData<Business>(valid && tab === 'business' ? base + '/analytics' + suffix : '');
     const usage = useStaffData<Usage>(valid && tab === 'usage' && config.canManage ? base + '/usage' + suffix : '');
+    const shopping = useStaffData<Record<string, number | null>>(valid && tab === 'business' && config.canManage && organizationId
+        ? '/organizations/' + organizationId + '/woocommerce-analytics' + suffix : '');
     const current = tab === 'usage' ? usage : business;
     return <div className="space-y-5">
         {config.canManage && <div role="group" aria-label="Analytics view" className="flex flex-wrap gap-2">
@@ -74,6 +78,18 @@ function AnalyticsView({ base, website, config }: SocketScope) {
         {current.error && <LoadError message={current.error} retry={current.refresh}/>}
         {valid && !current.data && !current.error && <p role="status" className={quiet}>Loading metrics…</p>}
         {business.data && tab === 'business' && <BusinessView data={business.data}/>}
+        {shopping.data && tab === 'business' && <section className="space-y-3">
+            <h2 className="text-lg font-semibold">WooCommerce shopping activity</h2>
+            <p className={quiet}>Opted-in chats only. Cart additions are reported after WooCommerce confirms the browser request. Checkout clicks count link interactions.</p>
+            <div className="grid grid-cols-2 gap-3 md:grid-cols-4">
+                {Object.entries({
+                    conversations: 'Shopping conversations', searches: 'Product searches', recommendations: 'Recommendation replies shown',
+                    impressions: 'Product cards rendered', clicks: 'Product card clicks', cartAdditions: 'Cart additions',
+                    checkoutClicks: 'Checkout link clicks', leads: 'Shopping leads', verifiedOrders: 'Verified orders', verifiedRevenue: 'Verified revenue',
+                }).map(([key, label]) => <Metric key={key} label={label}
+                    value={shopping.data?.[key] == null ? 'Unavailable' : number.format(shopping.data[key])}/>)}
+            </div>
+        </section>}
         {usage.data && tab === 'usage' && <UsageView data={usage.data}/>}
     </div>;
 }

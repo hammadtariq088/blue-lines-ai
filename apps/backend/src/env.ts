@@ -1,10 +1,12 @@
+import { wooEnv, checkWooEnv } from "./woocommerce/config.js";
 import { widgetEnv, checkWidgetEnv } from './widget/config.js';
 import { z } from 'zod';
 import { chatEnv, checkChatEnv } from './chat/config.js';
 import { knowledgeEnv, checkKnowledgeEnv } from './knowledge/config.js';
 import { productionEnv, checkProductionEnv } from './production.js';
-export const envSchema = z.object({
+const envShape = z.object({
     ...productionEnv.shape,
+    ...wooEnv.shape,
     ...chatEnv.shape,
     ...widgetEnv.shape,
     ...knowledgeEnv.shape,
@@ -20,8 +22,9 @@ export const envSchema = z.object({
         }
     }), 'Use comma-separated exact origins without trailing slashes'),
     CREDENTIAL_ENCRYPTION_KEY: z.string().regex(/^[0-9a-fA-F]{64}$/).optional()
-}).superRefine(checkChatEnv).superRefine(checkKnowledgeEnv).superRefine(checkWidgetEnv).superRefine(checkProductionEnv);
-export type Env = z.infer<typeof envSchema>;
+});
+export type Env = z.infer<typeof envShape>;
+export const envSchema = envShape.superRefine(checkChatEnv).superRefine(checkKnowledgeEnv).superRefine(checkWidgetEnv).superRefine(checkProductionEnv).superRefine(checkWooEnv);
 export function readEnv() {
     const result = envSchema.safeParse(process.env);
     if (!result.success)

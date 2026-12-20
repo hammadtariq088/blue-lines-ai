@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import pg from 'pg';
 import { checkSupportRace } from './test-support-race.mjs';
+import { checkWooWorker } from './test-woocommerce-worker.mjs';
 import { checkKnowledgeWorker } from './test-knowledge-worker.mjs';
 
 const connectionString = process.env.TEST_DATABASE_URL;
@@ -11,7 +12,7 @@ if (!connectionString) {
 }
 
 const files = ['tenant_isolation.sql', 'private_chat.sql', 'private_knowledge.sql', 'hybrid_retrieval.sql', 'ai_quota.sql',
-    'chatbot_builder.sql', 'widget_development.sql', 'production_runtime.sql', 'support_crm.sql'];
+    'chatbot_builder.sql', 'widget_development.sql', 'production_runtime.sql', 'support_crm.sql', 'woocommerce.sql'];
 const client = new pg.Client({ connectionString });
 
 async function checkQuotaLock() {
@@ -64,7 +65,8 @@ try {
     await checkQuotaLock();
     await checkSupportRace(client, connectionString);
     await checkKnowledgeWorker(client, connectionString);
-    console.info('Database isolation, CRM, support takeover, quota and concurrent knowledge worker tests passed (fixtures cleaned up).');
+    await checkWooWorker(client, connectionString);
+    console.info('Database isolation, CRM, support takeover, quota and concurrent worker tests passed (fixtures cleaned up).');
 } catch {
     console.error('Database tests failed. Check database configuration and run the SQL locally for details.');
     process.exitCode = 1;

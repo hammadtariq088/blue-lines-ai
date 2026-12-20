@@ -90,7 +90,7 @@ const pinnedFetch: CrawlTransport = (url, address, agent, signal) => new Promise
     req.end();
 });
 
-async function resolveWithDeadline(resolve: ResolveAddress, host: string, signal: AbortSignal) {
+export async function resolveWithDeadline(resolve: ResolveAddress, host: string, signal: AbortSignal) {
     const deadline = AbortSignal.any([signal, AbortSignal.timeout(5000)]);
     deadline.throwIfAborted();
     return new Promise<string[]>((done, fail) => {

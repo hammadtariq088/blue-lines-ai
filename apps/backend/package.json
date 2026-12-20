@@ -11,7 +11,8 @@
     "test": "vitest run",
     "start:knowledge-worker": "node dist/knowledge-worker.js",
     "start:knowledge": "node dist/knowledge-job.js --production",
-    "knowledge:ingest": "node --env-file-if-exists=.env --import tsx src/knowledge/command.ts"
+    "knowledge:ingest": "node --env-file-if-exists=.env --import tsx src/knowledge/command.ts",
+    "start:woocommerce-worker": "node dist/woocommerce-worker.js"
   },
   "dependencies": {
     "@blue-lines/shared": "*",

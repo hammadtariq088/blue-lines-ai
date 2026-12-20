@@ -6,7 +6,7 @@ import cors from 'cors';
 import { rateLimit } from 'express-rate-limit';
 import { createClient } from '@supabase/supabase-js';
 import { z } from 'zod';
-import { DEFAULT_KNOWLEDGE_MIN_SIMILARITY, empty, leadForm, leadSubmission, privateChatMessage, widgetSettings, WIDGET_ASSET_PATH, WIDGET_VERSION } from '@blue-lines/shared';
+import { DEFAULT_KNOWLEDGE_MIN_SIMILARITY, empty, leadForm, leadSubmission, privateChatMessage, widgetSettings, wooCartIntent, wooConsent, wooInteraction, WIDGET_ASSET_PATH, WIDGET_VERSION } from '@blue-lines/shared';
 import type { Env } from '../env.js';
 import { HttpError } from '../http-error.js';
 import { reportQuotaCheckViolation } from '../chat/constraint-diagnostics.js';
@@ -19,6 +19,7 @@ import { meteredEmbeddings } from '../knowledge/store.js';
 import { visitorTokens, type VisitorScope } from './tokens.js';
 import { runtimeFeatures } from '../production.js';
 import { widgetOrigin } from './config.js';
+import { authorizeCart, shopTurn } from '../woocommerce/shopping.js';
 
 const root = '/widget/v1';
 type Rpc = (name: string, args?: Record<string, unknown>, signal?: AbortSignal) => Promise<unknown>;
@@ -26,6 +27,7 @@ type Options = {
     origins: string[]; secret: string; provider?: ChatProvider; projectLimit: number; maxOutput: number;
     support?: boolean; runtime?: 'production' | 'development';
     model: string; inputRate: number; outputRate: number; assetDir?: string;
+    shopping?: { cart: boolean; order: boolean; embed?: (scope: VisitorScope, turn: string, query: string, signal: AbortSignal) => Promise<number[]> };
     retrieve?: (scope: VisitorScope, turn: string) => Retrieve;
 };
 const visitorSchema = z.object({ session: z.uuid(), tenant: z.uuid(), site: z.uuid(), bot: z.uuid(), publicId: z.uuid(),
@@ -34,7 +36,7 @@ const citation = z.object({ id: z.number().int().min(1).max(3), title: z.string(
     url: z.string().max(1800).nullable(), documentReference: z.number().int().min(1).max(3).optional() });
 const publicBot = z.object({ botId: z.uuid() }).strict();
 const previousWidgetVersion = '0.6.1';
-const connection = publicBot.extend({ widgetVersion: z.enum([WIDGET_VERSION, previousWidgetVersion]).optional() });
+const connection = publicBot.extend({ widgetVersion: z.enum([WIDGET_VERSION, '0.7.0', previousWidgetVersion]).optional() });
 const history = z.object({ widget: widgetSettings, publicId: z.uuid(), messages: z.array(z.object({
     id: z.uuid().optional(), role: z.enum(['user','assistant','agent']), content: z.string().max(32000), citations: z.array(citation).max(3),
     createdAt: z.string().optional(),
@@ -78,7 +80,7 @@ export function registerWidget(app: Express, options: Options, rpc: Rpc) {
         res.end(`event: done\ndata: ${JSON.stringify(data)}\n\n`);
     };
     if (options.assetDir) {
-        for (const [path, file] of [[WIDGET_ASSET_PATH, 'widget.js'],
+        for (const [path, file] of [[WIDGET_ASSET_PATH, 'widget.js'], ['/widget/assets/0.7.0/widget.js', 'legacy/0.7.0.js'],
             [`/widget/assets/${previousWidgetVersion}/widget.js`, `legacy/${previousWidgetVersion}.js`]]) {
             app.get(path, cors({ origin: options.origins, methods: ['GET', 'HEAD'] }), (_req, res, next) => {
                 res.vary('Origin');
@@ -147,6 +149,28 @@ export function registerWidget(app: Express, options: Options, rpc: Rpc) {
     });
     const visitor = (res: Response) => res.locals.visitor as VisitorScope;
 
+    const activity = (s: VisitorScope, operation: string, payload: object = {}) =>
+        rpc('woo_activity', { ...scopeArgs(s), operation, payload });
+    if (options.shopping && live) {
+        if (options.shopping.cart) app.post(root + '/shopping-cart-check', async (req, res) => {
+            const { id, variation } = wooCartIntent.parse(req.body);
+            const s = visitor(res);
+            const signal = AbortSignal.timeout(12_000);
+            const allowed = await authorizeCart(id, variation, () => rpc('woo_widget',
+                { ...scopeArgs(s), filters: { ids: [id] } }, signal), signal);
+            if (!allowed) throw new HttpError(409, 'Cart item is no longer available through the assistant');
+            res.status(204).end();
+        });
+        app.post(root + '/shopping-consent', async (req, res) => {
+            const body = wooConsent.parse(req.body);
+            res.json({ enabled: await activity(visitor(res), 'consent', body) === true });
+        });
+        app.post(root + '/shopping-interaction', async (req, res) => {
+            const { kind, ...payload } = wooInteraction.parse(req.body);
+            await activity(visitor(res), kind, payload);
+            res.status(204).end();
+        });
+    }
     app.get(root + '/session', async (_req, res) => {
         const s = visitor(res);
         const result = support
@@ -230,6 +254,24 @@ export function registerWidget(app: Express, options: Options, rpc: Rpc) {
             await guardTurn();
             const social = conversationalReply(message);
             if (support) void watch();
+            const shopping = !social && options.shopping && live
+                ? await shopTurn(message, prior, settings.language, filters => rpc('woo_widget', { ...args, filters }, signal),
+                    options.shopping, signal, query => options.shopping!.embed?.(scope, turn, query, signal) ?? Promise.reject()) : undefined;
+            if (shopping) {
+                await guardTurn();
+                const accepted = await finish('completed', shopping.answer, metering, false);
+                saved = true;
+                if (!accepted) handoff.abort();
+                const optedIn = await activity(scope, 'preference').catch(() => undefined);
+                const tracked = optedIn === true && await activity(scope, 'reply', {
+                    turn, searched: shopping.searched ?? false, products: shopping.products?.map(p => p.id) ?? [],
+                    checkout: shopping.commerce?.action === 'checkout',
+                }).catch(() => false) === true;
+                await send('delta', { text: shopping.answer });
+                await send('done', { citations: [], products: shopping.products, commerce: shopping.commerce,
+                    analytics: typeof optedIn === 'boolean' ? { enabled: optedIn, turn: tracked ? turn : undefined } : undefined });
+                return;
+            }
             const evidence = !social && options.retrieve ? await options.retrieve(scope, turn)(
                 { tenant: scope.tenant, site: scope.site, bot: scope.bot, actor: scope.session, thread: scope.session, turn }, message, signal, prior,
             ) : undefined;
@@ -316,6 +358,20 @@ function createWidget(env: Env, key: string, origins: string[], secret: string, 
         assetDir: resolve(env.WIDGET_ASSET_DIR ?? '../widget/dist'), projectLimit, maxOutput: env.OPENAI_MAX_OUTPUT_TOKENS ?? 512,
         model: provider ? env.OPENAI_CHAT_MODEL! : 'local-mock', inputRate: env.OPENAI_INPUT_USD_PER_MILLION ?? 0,
         outputRate: env.OPENAI_OUTPUT_USD_PER_MILLION ?? 0,
+        shopping: env.PRODUCTION_WOOCOMMERCE_SHOPPING_ENABLED === 'true' ? {
+            cart: env.PRODUCTION_WOOCOMMERCE_CART_ENABLED === 'true',
+            order: env.PRODUCTION_WOOCOMMERCE_ORDER_TRACKING_ENABLED === 'true',
+            embed: embed && env.WOOCOMMERCE_EMBEDDINGS_ENABLED === 'true' ? async (scope, turn, query, signal) => {
+                const meter = meteredEmbeddings({ rpc: (name, p, requestSignal) => name === 'knowledge_reserve'
+                    ? rpc('widget_reserve', { ...scopeArgs(scope), turn, amount: p?.amount, project_limit: projectLimit, mode: 'embedding' }, requestSignal)
+                    : rpc('knowledge_embed_finish', p, requestSignal) }, embed, {
+                    model: env.OPENAI_EMBEDDING_MODEL!, budget: projectLimit, usdPerMillion: env.OPENAI_EMBEDDING_USD_PER_MILLION!,
+                });
+                const [vector] = await meter.embed({ tenant: scope.tenant, site: scope.site, bot: scope.bot,
+                    actor: scope.session, thread: scope.session, turn }, [query], signal);
+                return vector;
+            } : undefined,
+        } : undefined,
         retrieve: embed && provider && runtimeFeatures(env).rag ? (scope, turn) => {
             const model = env.OPENAI_EMBEDDING_MODEL!;
             const args = scopeArgs(scope);
