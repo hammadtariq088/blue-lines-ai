@@ -1,10 +1,10 @@
 import { createServer } from 'node:http';
 import { Duplex } from 'node:stream';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { starterDraft, widgetSnippet, WIDGET_ASSET_PATH, WIDGET_VERSION } from '@blue-lines/shared';
 import { createApp } from '../src/app.js';
 import { envSchema } from '../src/env.js';
-import { registerWidget } from '../src/widget/routes.js';
+import { createProductionWidget, registerWidget } from '../src/widget/routes.js';
 import { visitorTokens, type VisitorScope } from '../src/widget/tokens.js';
 import { HttpError } from '../src/http-error.js';
 
@@ -21,21 +21,25 @@ const tokens = visitorTokens(secret);
 const environment = { PORT: 4000, SUPABASE_URL: 'https://supabase.example.invalid',
     SUPABASE_ANON_KEY: 'fixture-public-api-key', CORS_ORIGINS: [origin] };
 const header = { Origin: origin };
+const publishedSettings = {
+    instructions: 'Protected instructions', contact: '', dailyTokens: 100000, requestsPerMinute: 3,
+    personality: 'professional', language: 'en', supportMessage: '',
+};
+const quotaFields = { knowledgeDailyTokens: 42000, catalogDailyTokens: 21000, monthlyUsd: 12.5 };
 
 function fixture(nodeEnv: 'production' | 'test' = 'test', productionEnabled = false) {
     const visitor = { ...scope, live: productionEnabled };
     const provider = productionEnabled ? async function* () {
         yield { type: 'done' as const, usage: { input_tokens: 0, output_tokens: 0 }, limited: false };
     } : undefined;
-    const rpc = vi.fn(async (name: string, args?: Record<string, unknown>) => {
+    const rpc = vi.fn(async (name: string, args?: Record<string, unknown>): Promise<unknown> => {
         if (name === 'widget_open') return { ...visitor, widget, draft_ai: 'private fixture', published_ai: 'private too' };
         if (name === 'widget_connection_status') return args?.public_id === scope.publicId ? widget : null;
         if (name === 'widget_session') {
             if (args?.sid !== scope.session || args?.tenant !== scope.tenant || args?.uses_live !== visitor.live) throw new HttpError(404, 'Session unavailable');
             return { widget, publicId: scope.publicId, messages: [], privateSettings: 'private fixture' };
         }
-        if (name === 'widget_begin') return { turn, business: 'Fixture', history: [],
-            settings: { instructions: 'Protected instructions', contact: '', dailyTokens: 100000, requestsPerMinute: 3 } };
+        if (name === 'widget_begin') return { turn, business: 'Fixture', history: [], settings: publishedSettings };
         return null;
     });
     const app = createApp({ ...environment, NODE_ENV: nodeEnv, PRODUCTION_WIDGET_ENABLED: productionEnabled ? 'true' : undefined }, async () => { throw new HttpError(401, 'Invalid or expired token'); }, undefined, instance => registerWidget(instance, {
@@ -170,7 +174,7 @@ describe('production support widget', () => {
         const provider = vi.fn(async function* () {
             yield { type: 'done' as const, usage: { input_tokens: 0, output_tokens: 0 }, limited: false };
         });
-        const rpc = vi.fn(async (name: string, args?: Record<string, unknown>) => {
+        const rpc = vi.fn(async (name: string, args?: Record<string, unknown>): Promise<unknown> => {
             if (name === 'widget_open') return { ...liveScope, widget };
             if (name === 'widget_connection_status') return widget;
             switch (args?.operation) {
@@ -179,7 +183,7 @@ describe('production support widget', () => {
                 case 'history': return { widget, publicId: scope.publicId, handling, status: 'open', streaming: false,
                     leadSaved: false, leadForm: null, leadFormRevision: null, messages: [], email: 'unexpected@example.invalid' };
                 case 'begin': return handling === 'human' ? { handling } : { turn, revision: 1, business: 'Fixture', history: [],
-                    settings: { instructions: 'Protected instructions', contact: '', dailyTokens: 100000, requestsPerMinute: 3 } };
+                    settings: publishedSettings };
                 case 'guard': return { active };
                 case 'lead': return { saved: true };
                 case 'finish': return { accepted: active };
@@ -191,6 +195,103 @@ describe('production support widget', () => {
                 maxOutput: 512, model: 'fixture', inputRate: 0, outputRate: 0 }, rpc));
         return { app, provider, rpc };
     }
+
+    const send = (app: ReturnType<typeof createApp>) => request(app, 'POST', '/widget/v1/messages',
+        { ...header, Authorization: 'Bearer ' + tokens.issue(liveScope) }, { message: 'Hello' });
+    const reservation = (support: boolean, settings: object) => ({
+        turn, business: 'Fixture', history: [], settings, ...(support ? { revision: 1 } : {}),
+    });
+    afterEach(() => {
+        vi.restoreAllMocks();
+        vi.unstubAllGlobals();
+    });
+
+    describe.each([false, true])('widget support enabled %s', support => {
+        const setup = () => support ? supportFixture('ai') : fixture('production', true);
+        it.each([{}, quotaFields, { monthlyUsd: 5 }])('accepts published settings with quota overrides %o', async overrides => {
+            const { app, rpc } = setup();
+            rpc.mockResolvedValueOnce(reservation(support, { ...publishedSettings, ...overrides }));
+            const wire = await send(app);
+            expect(wire).toMatch(/^HTTP\/1.1 200/);
+            expect(wire).toContain('event: done');
+            expect(wire).not.toContain('Protected instructions');
+            expect(wire).not.toContain('monthlyUsd');
+            const finish = { turn, result: 'completed' };
+            if (support) {
+                expect(rpc).toHaveBeenLastCalledWith('support_widget', expect.objectContaining({
+                    operation: 'finish', payload: expect.objectContaining({ ...finish, revision: 1 }),
+                }), undefined);
+            } else {
+                expect(rpc).toHaveBeenLastCalledWith('widget_finish', expect.objectContaining(finish));
+            }
+        });
+
+        it('logs only safe validation metadata and settles a rejected reservation at zero', async () => {
+            const { app, rpc } = setup();
+            const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+            rpc.mockResolvedValueOnce({
+                ...reservation(support, { ...publishedSettings, monthlyUsd: 'private-value', secretKey: 'credential' }),
+                history: [{ role: 'user', content: 'private-message' }, { role: 'user', content: null }],
+            });
+            const wire = await send(app);
+            expect(wire).toMatch(/^HTTP\/1.1 503/);
+            expect(wire).not.toContain('event: ready');
+            expect(log).toHaveBeenCalledTimes(1);
+            expect(log).toHaveBeenCalledWith('Invalid widget reservation', {
+                requestId: /X-Request-ID: ([^\r]+)/i.exec(wire)?.[1],
+                issues: expect.arrayContaining([
+                    { path: 'settings.monthlyUsd', code: 'invalid_type' },
+                    { path: 'settings', code: 'unrecognized_keys' },
+                    { path: 'history.1.content', code: 'invalid_type' },
+                ]),
+            });
+            expect(JSON.stringify(log.mock.calls)).not.toMatch(/private-value|secretKey|credential|private-message|Protected instructions/);
+            expect(rpc).toHaveBeenCalledTimes(2);
+            expect(rpc).toHaveBeenLastCalledWith('ai_finish_unpublished', {
+                tenant: scope.tenant, bot: scope.bot, thread: scope.session, turn,
+                usage: expect.objectContaining({ inputTokens: 0, outputTokens: 0, singleAttempt: true, estimatedUsd: 0 }),
+            });
+        });
+
+        it('returns a quota denial with retry information before dispatch', async () => {
+            const retryAt = '2099-01-01T00:00:00Z';
+            const reason = 'ai_chat_daily_tokens';
+            const detail = JSON.stringify({ retryAt, requestedTokens: 4200, privateText: 'private-value' });
+            const fetch = vi.fn().mockResolvedValue(support
+                ? Response.json({ limit: true, reason, detail })
+                : Response.json({ code: '54000', message: reason, details: detail }, { status: 500 }));
+            vi.stubGlobal('fetch', fetch);
+            const env = envSchema.parse({
+                ...environment, NODE_ENV: 'production', CORS_ORIGINS: origin,
+                PRODUCTION_WIDGET_ENABLED: 'true', PRODUCTION_HYBRID_RAG_ENABLED: 'true', PRODUCTION_KNOWLEDGE_ENABLED: 'true',
+                SUPPORT_WORKSPACE_ENABLED: String(support), PRODUCTION_WIDGET_SUPPORT_ENABLED: String(support),
+                PRODUCTION_WIDGET_SIGNING_KEY: secret, PRODUCTION_WIDGET_ORIGINS: origin,
+                SUPABASE_PRODUCTION_RPC_KEY: 'fixture-production-rpc-key', OPENAI_API_KEY: 'sk-fixture-not-a-real-token',
+                OPENAI_CHAT_MODEL: 'fixture', OPENAI_EMBEDDING_MODEL: 'fixture', OPENAI_MAX_OUTPUT_TOKENS: 512,
+                OPENAI_INPUT_USD_PER_MILLION: 1, OPENAI_OUTPUT_USD_PER_MILLION: 2, OPENAI_EMBEDDING_USD_PER_MILLION: 1,
+            });
+            const provider = vi.fn();
+            const app = createApp(env, undefined, undefined, createProductionWidget(env, provider, vi.fn()));
+            const wire = await send(app);
+            expect(wire).toMatch(/^HTTP\/1.1 429/);
+            expect(wire).toMatch(/Retry-After: \d+/i);
+            expect(wire).toContain('"code":"ai_chat_daily_tokens"');
+            expect(wire).toContain(retryAt);
+            expect(wire).not.toContain('private-value');
+            expect(fetch).toHaveBeenCalledTimes(1);
+            expect(String(fetch.mock.calls[0][0])).toContain(support ? '/rpc/support_widget' : '/rpc/widget_begin');
+            expect(provider).not.toHaveBeenCalled();
+        });
+    });
+
+    it('settles an invalid support revision before the provider starts', async () => {
+        const { app, rpc, provider } = supportFixture('ai');
+        vi.spyOn(console, 'error').mockImplementation(() => {});
+        rpc.mockResolvedValueOnce({ ...reservation(true, publishedSettings), revision: 'invalid' });
+        expect(await send(app)).toMatch(/^HTTP\/1.1 503/);
+        expect(provider).not.toHaveBeenCalled();
+        expect(rpc).toHaveBeenLastCalledWith('ai_finish_unpublished', expect.objectContaining({ turn }));
+    });
 
     it('labels production and negotiates the old and current WordPress widget contracts', async () => {
         const { app } = supportFixture('human');

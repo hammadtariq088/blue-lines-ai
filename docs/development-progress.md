@@ -155,3 +155,9 @@ The incremental quota migration separates daily chat and query tokens, knowledge
 Widget reservations now cover one attempt. Verified terminal usage settles the charge even for unusable provider output. Unknown usage retains its estimate. Operators can mark stale work and reconcile independently verified charges. The [quota guide](ai-quota.md) includes the policy setup, deployment order, error codes and recovery queries.
 
 Lint, typecheck, all 137 workspace tests and all builds passed. The full database regression suite passed on disposable native PostgreSQL 17.12 with pgvector 0.8.7 and local Supabase Auth, Storage and role fixtures. An upgrade fixture preserved historical settled, unknown and pending charges. Hosted Supabase HTTP, Auth and Storage remain unverified. No production changes or paid OpenAI requests were made.
+
+## Widget reservation validation fix
+
+Both widget begin paths returned quota overrides that the strict backend settings schema rejected with `unrecognized_keys`. The reservation parser now uses the builder’s optional validators for `knowledgeDailyTokens`, `catalogDailyTokens` and `monthlyUsd`. Legacy snapshots inherit the database policy defaults. Support handoffs and quota denials are handled before reservation validation. Invalid reservations log the request ID, safe field paths and issue codes. A known turn is settled at zero before dispatch.
+
+Lint, typecheck, all 148 workspace tests, builds and the database suite passed against the upgraded disposable PostgreSQL 17.12 fixture with pgvector and local Supabase schemas. The fix requires an API rollout only. Production and paid provider calls were outside this verification.

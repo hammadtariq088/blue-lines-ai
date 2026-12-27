@@ -1,4 +1,4 @@
-import { aiQuotaSnapshot, DEFAULT_KNOWLEDGE_MIN_SIMILARITY, language, personality, privateChatMessage, retrievalStatus } from '@blue-lines/shared';
+import { aiQuotaSnapshot, DEFAULT_KNOWLEDGE_MIN_SIMILARITY, language, personality, privateChatMessage, privateChatSettings, retrievalStatus } from '@blue-lines/shared';
 import { once } from 'node:events';
 import type { Express, Response } from 'express';
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
@@ -22,12 +22,12 @@ const configuration = z.object({
     name: z.string().trim().min(2).max(120),
     instructions: z.string().trim().max(3000),
     contact: z.string().trim().max(240),
-    dailyTokens: z.number().int().min(1000).max(1_000_000),
-    requestsPerMinute: z.number().int().min(1).max(10),
+    ...privateChatSettings.pick({ dailyTokens: true, requestsPerMinute: true }).shape,
 }).strict();
 export const reservationSchema = z.object({
     turn: uuid, business: z.string(),
     settings: configuration.omit({ name: true }).extend({
+        ...privateChatSettings.pick({ knowledgeDailyTokens: true, catalogDailyTokens: true, monthlyUsd: true }).shape,
         language: language.optional(), personality: personality.optional(),
         supportMessage: z.string().max(320).optional(),
     }),

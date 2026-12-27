@@ -39,6 +39,23 @@ const citation = z.object({ id: z.number().int().min(1).max(3), title: z.string(
 const publicBot = z.object({ botId: z.uuid() }).strict();
 const previousWidgetVersion = '0.6.1';
 const connection = publicBot.extend({ widgetVersion: z.enum([WIDGET_VERSION, '0.7.0', previousWidgetVersion]).optional() });
+const supportReservation = reservationSchema.extend({ revision: z.number().int().nonnegative() });
+const supportDenial = z.strictObject({ limit: z.literal(true), reason: z.string().optional(), detail: z.string().nullish() });
+const supportHandoff = z.strictObject({ handling: z.enum(['requested', 'human']) });
+const reservationFields = new Set([
+    ...Object.keys(supportReservation.shape), ...Object.keys(reservationSchema.shape.settings.shape), 'role', 'content',
+]);
+
+function reportInvalidReservation(requestId: string, error: z.ZodError) {
+    // Only schema-defined paths are safe. Issue messages, values and unknown keys can contain visitor data.
+    const issues = error.issues.slice(0, 10).map(issue => ({
+        code: issue.code,
+        path: issue.path.map(key => typeof key === 'number' || (typeof key === 'string' && reservationFields.has(key))
+            ? key : '[unknown]').join('.') || '$',
+    }));
+    console.error('Invalid widget reservation', { requestId, issues });
+}
+
 const history = z.object({ widget: widgetSettings, publicId: z.uuid(), messages: z.array(z.object({
     id: z.uuid().optional(), role: z.enum(['user','assistant','agent']), content: z.string().max(32000), citations: z.array(citation).max(3),
     createdAt: z.string().optional(),
@@ -206,12 +223,15 @@ export function registerWidget(app: Express, options: Options, rpc: Rpc) {
         const raw = support
             ? await widgetSupport(scope, 'begin', { message, fingerprint, outputLimit: options.maxOutput })
             : await rpc('widget_begin', { ...args, message, fingerprint, output_limit: options.maxOutput, project_limit: null });
-        const state = z.object({ handling: z.enum(['requested','human']).optional(), limit: z.boolean().optional(),
-            reason: z.string().optional(), detail: z.string().optional(), revision: z.number().int().optional() }).parse(raw);
-        if (support && state.limit) throw chatQuotaError(state.reason, state.detail);
-        if (support && state.handling) { sendState(res, { handling: state.handling }); return; }
-        const data = reservationSchema.safeParse(raw);
+        if (support) {
+            const denial = supportDenial.safeParse(raw);
+            if (denial.success) throw chatQuotaError(denial.data.reason, denial.data.detail ?? undefined);
+            const handoff = supportHandoff.safeParse(raw);
+            if (handoff.success) { sendState(res, handoff.data); return; }
+        }
+        const data = (support ? supportReservation : reservationSchema).safeParse(raw);
         if (!data.success) {
+            reportInvalidReservation(res.locals.requestId, data.error);
             const known = reservationSchema.pick({ turn: true }).safeParse(raw);
             if (known.success) await rpc('ai_finish_unpublished', {
                 tenant: scope.tenant, bot: scope.bot, thread: scope.session, turn: known.data.turn, usage: unusedChatUsage(options.model),
@@ -219,13 +239,14 @@ export function registerWidget(app: Express, options: Options, rpc: Rpc) {
             throw new HttpError(503, 'Published assistant unavailable');
         }
         const { turn, business, settings, history: prior } = data.data;
+        const revision = 'revision' in data.data ? data.data.revision : undefined;
         const deadline = AbortSignal.timeout(30_000);
         const handoff = new AbortController();
         const signal = AbortSignal.any([deadline, disconnect.signal, handoff.signal]);
         const guardTurn = async () => {
             if (!support) return;
             const result = z.object({ active: z.boolean() }).parse(
-                await widgetSupport(scope, 'guard', { revision: state.revision }, signal));
+                await widgetSupport(scope, 'guard', { revision }, signal));
             if (!result.active) handoff.abort();
             signal.throwIfAborted();
         };
@@ -244,7 +265,7 @@ export function registerWidget(app: Express, options: Options, rpc: Rpc) {
                 await rpc('widget_finish', { ...args, turn, result, answer, usage });
                 return true;
             }
-            const final = await widgetSupport(scope, 'finish', { turn, revision: state.revision, result, answer, usage, fallback });
+            const final = await widgetSupport(scope, 'finish', { turn, revision, result, answer, usage, fallback });
             return z.object({ accepted: z.boolean() }).parse(final).accepted;
         };
         const send = async (event: string, payload: unknown) => {

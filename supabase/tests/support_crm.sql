@@ -17,7 +17,8 @@ insert into public.chatbots(id,widget_public_id,organization_id,website_id,name,
 values ('88444444-4444-4444-8444-444444444441','88444444-4444-4444-8444-444444444442',
     '88222222-2222-4222-8222-222222222221','88333333-3333-4333-8333-333333333331','Support bot','active',
     '{"name":"Support bot","domains":["support.example.invalid"],"language":"en","email":"","whatsapp":"","supportMessage":""}',
-    '{"instructions":"Fixture","dailyTokens":150000,"requestsPerMinute":30}',now());
+    '{"personality":"professional","instructions":"Fixture","dailyTokens":5000,"requestsPerMinute":10,
+      "knowledgeDailyTokens":42000,"catalogDailyTokens":21000,"monthlyUsd":12.5,"knowledgeSourceIds":[]}',now());
 insert into public.conversations(id,organization_id,chatbot_id,internal_user_id)
 values ('88555555-5555-4555-8555-555555555551','88222222-2222-4222-8222-222222222221',
     '88444444-4444-4444-8444-444444444441','88111111-1111-4111-8111-111111111111');
@@ -77,7 +78,18 @@ begin
     exception when no_data_found then null; end;
     request := request||jsonb_build_object('fingerprint',fingerprint);
     turn := public.support_widget(sid,tenant,site,bot,origin,true,'begin',request);
-    if not (turn ? 'turn') then raise exception 'AI did not reserve'; end if;
+    if not (turn ? 'turn') or jsonb_typeof(turn->'revision') is distinct from 'number'
+       or not (turn->'settings' @> '{"knowledgeDailyTokens":42000,"catalogDailyTokens":21000,"monthlyUsd":12.5}')
+       or turn->'settings' ? 'knowledgeSourceIds' then
+        raise exception 'Support reservation projection failed';
+    end if;
+    raw := public.support_widget(
+        (public.widget_open(public_id,origin,'support.example.invalid',fingerprint,true)->>'session')::uuid,
+        tenant,site,bot,origin,true,'begin',request);
+    if raw->'limit' is distinct from 'true'::jsonb or raw->>'reason' is distinct from 'ai_chat_daily_tokens'
+       or (raw->>'detail')::jsonb->>'retryAt' is null or raw ? 'turn' then
+        raise exception 'Expected support quota denial with retry details';
+    end if;
 
     set local role authenticated;
     perform set_config('request.jwt.claim.sub',agent::text,true);
@@ -151,7 +163,10 @@ begin
         raise exception 'Cross-tenant inbox leaked';
     exception when insufficient_privilege then null; end;
     perform set_config('request.jwt.claim.sub',owner_id::text,true);
-    if (public.support_notifications(tenant)->>'unread')::int<>1 then raise exception 'Message notification was duplicated'; end if;
+    raw := public.support_notifications(tenant);
+    if (raw->>'unread')::int<>2 or not (raw->'items' @> jsonb_build_array(jsonb_build_object('kind','usage_limit','resource_id',bot))) then
+        raise exception 'Expected the original notification and one chatbot quota alert';
+    end if;
     perform public.support_notifications(tenant,'{"action":"read_all"}');
     if (public.support_notifications(tenant)->>'unread')::int<>0 then raise exception 'Mark all failed'; end if;
     begin

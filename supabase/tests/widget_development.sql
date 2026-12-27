@@ -12,7 +12,7 @@ values
  ('a6444444-4444-8444-8444-444444444444','a6455555-5555-8555-8555-555555555555',
   'a6222222-2222-4222-8222-222222222222','a6333333-3333-4333-8333-333333333333','A','active',
   '{"name":"Published A","domains":["host.example.org"],"language":"en","email":"","whatsapp":"","supportMessage":""}',
-  '{"instructions":"Never leak","dailyTokens":100000,"requestsPerMinute":4,"knowledgeSourceIds":["a6777777-7777-8777-8777-777777777777"]}',
+  '{"personality":"professional","instructions":"Never leak","dailyTokens":100000,"requestsPerMinute":4,"knowledgeSourceIds":["a6777777-7777-8777-8777-777777777777"]}',
   now(),'{"name":"Private draft"}','{"knowledgeSourceIds":["a6888888-8888-8888-8888-888888888888"]}'),
  ('b6444444-4444-8444-8444-444444444444','b6455555-5555-8555-8555-555555555555',
   'b6222222-2222-4222-8222-222222222222','b6333333-3333-4333-8333-333333333333','B','active',
@@ -61,7 +61,20 @@ begin
         perform public.widget_session(other,tenant,site,bot,origin,true,'history');
         raise exception 'Cross-tenant session matched';
     exception when no_data_found then null; end;
-    mark := (public.widget_begin(one,tenant,site,bot,origin,true,anon_hash,'Hello',512,1)->>'turn')::uuid;
+    raw := public.widget_begin(one,tenant,site,bot,origin,true,anon_hash,'Hello',512,1);
+    if raw->'settings' ?| array['knowledgeDailyTokens','catalogDailyTokens','monthlyUsd','knowledgeSourceIds']
+       or raw#>>'{settings,personality}' is distinct from 'professional' then
+        raise exception 'Legacy widget settings projection changed';
+    end if;
+    mark := (raw->>'turn')::uuid;
+    begin
+        perform public.widget_reserve(one,tenant,site,bot,origin,true,mark,100000,null,'embedding');
+        raise exception 'Widget query exceeded the daily chat limit';
+    exception when program_limit_exceeded then
+        if sqlerrm <> 'ai_chat_daily_tokens' then raise; end if;
+    end;
+    perform public.ai_finish_unpublished('b6222222-2222-4222-8222-222222222222',bot,one,mark,
+        '{"inputTokens":0,"outputTokens":0,"singleAttempt":true}');
     raw := public.widget_search(one,tenant,site,bot,origin,true,vector,'fixture-model',0.8);
     if jsonb_array_length(raw)<>1 or raw->0->>'title'<>'Published reference' then raise exception 'Published RAG selection failed'; end if;
     vector := '[0,1,' || repeat('0,',1533) || '0]';
@@ -74,7 +87,7 @@ begin
         perform public.widget_finish(two,tenant,site,bot,origin,true,mark,'completed','Wrong session','{}');
         raise exception 'A second session finalized another turn';
     exception when no_data_found then null; end;
-    perform public.widget_finish(one,tenant,site,bot,origin,true,mark,'completed','Reply','{"inputTokens":2,"outputTokens":3}');
+    perform public.widget_finish(one,tenant,site,bot,origin,true,mark,'completed','Reply','{"inputTokens":2,"outputTokens":3,"singleAttempt":true}');
     if jsonb_array_length(public.widget_session(one,tenant,site,bot,origin,true,'history')->'messages')<>2
        or jsonb_array_length(public.widget_session(two,tenant,site,bot,origin,true,'history')->'messages')<>0 then
         raise exception 'Transcript isolation failed';
