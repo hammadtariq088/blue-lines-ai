@@ -49,6 +49,8 @@ export const wooCartIntent = z.object({ id: wooId, variation: wooId.optional() }
 
 const skuText = z.string().regex(/^[A-Za-z0-9._-]{1,100}$/);
 export const wooShoppingFilter = wooSearch.extend({
+    sort: z.enum(['priceAsc','priceDesc','name']).optional(),
+    exactSku: z.literal(true).optional(),
     skuList: z.array(skuText).min(2).max(3).optional(),
     relatedSku: skuText.optional(),
 }).strict();

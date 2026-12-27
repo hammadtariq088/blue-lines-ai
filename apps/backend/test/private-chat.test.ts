@@ -173,9 +173,12 @@ describe('private chat', () => {
             expect(wire).not.toContain(secret);
             expect(wire).not.toContain('chat_test_turns_check');
             expect(provider).not.toHaveBeenCalled();
-            expect(log).toHaveBeenCalledExactlyOnceWith('AI quota constraint violation', {
+            expect(log).toHaveBeenCalledWith('AI quota constraint violation', {
                 sqlstate: '23514', rpc: 'public.chat_test_begin', stage: 'chat-reservation', constraint: 'chat_test_turns_check',
             });
+            expect(log).toHaveBeenCalledWith('Chat request failed', expect.objectContaining({
+                requestId: /X-Request-ID: ([^\r]+)/i.exec(wire)?.[1], stage: 'reservation', code: 'rpc_error',
+            }));
             reportQuotaCheckViolation('knowledge_embed_finish', {
                 code: '23514', message: `new row for relation "chat_test_turns" violates check constraint "${secret}"`,
             });
@@ -249,7 +252,8 @@ describe('private chat', () => {
             usage: { model: 'mock-model', inputTokens: 0, outputTokens: 0, singleAttempt: true, estimatedUsd: 0 },
         }));
     });
-    it.each(['How much does it cost?', 'Hi, what services does Blue Lines Tech offer?'])(
+    it.each(['How much does it cost?', 'Hi, what services does Blue Lines Tech offer?',
+        'Tell me about the company', 'کمپنی کے بارے میں بتائیں', 'Company ke bare mein batao'])(
         'grounds a private reply to %s in scoped references and persists source citations', async message => {
             const citations = [{ id: 1, documentId: bot, title: 'Contact', url: 'https://example.org/contact' }];
             const retrieve = vi.fn<Retrieve>().mockResolvedValue({ instructions: 'Trusted rules only', input: 'Untrusted reference text', citations });
@@ -259,7 +263,7 @@ describe('private chat', () => {
             const wire = await post(app, true, message);
             expect(wire).toContain('event: done');
             expect(wire).not.toContain('Untrusted reference text');
-            expect(retrieve).toHaveBeenCalledWith({ tenant: org, site, actor, bot, thread, turn }, message, expect.anything(), history);
+            expect(retrieve).toHaveBeenCalledWith({ tenant: org, site, actor, bot, thread, turn }, message, expect.anything(), history, expect.any(Function));
             expect(provider).toHaveBeenCalledWith(expect.objectContaining({
                 instructions: expect.stringContaining('Trusted rules only'),
                 input: [...history, { role: 'user', content: 'Untrusted reference text' }],

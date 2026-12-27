@@ -7,7 +7,7 @@ import { runtimeFeatures } from '../production.js';
 import type { Env } from '../env.js';
 import { HttpError } from '../http-error.js';
 import type { Retrieve } from '../knowledge/retrieve.js';
-import { KnowledgeDiagnostic } from '../knowledge/diagnostics.js';
+import { reportChatFailure, type ChatStage } from './diagnostics.js';
 import type { ChatProvider } from './openai.js';
 import { conversationalReply, noKnowledgeReply } from './conversation.js';
 import { reportQuotaCheckViolation } from './constraint-diagnostics.js';
@@ -159,9 +159,13 @@ export function registerInternalChat(app: Express, provider: ChatProvider, optio
         res.once('close', () => disconnect.abort());
         const raw = await rpc('chat_test_begin', {
             ...s, message, output_limit: options.maxOutput, project_limit: null, attempts: 1,
+        }).catch(error => {
+            reportChatFailure(res.locals.requestId, 'reservation', error);
+            throw error;
         });
         const reservation = reservationSchema.safeParse(raw);
         if (!reservation.success) {
+            reportChatFailure(res.locals.requestId, 'reservation', reservation.error);
             const known = reservationSchema.pick({ turn: true }).safeParse(raw);
             if (known.success) await rpc('chat_test_finish', {
                 ...s, turn: known.data.turn, result: 'failed', answer: null, usage: unusedChatUsage(options.model),
@@ -179,6 +183,7 @@ export function registerInternalChat(app: Express, provider: ChatProvider, optio
             if (!res.write(`event: ${name}\ndata: ${JSON.stringify(data)}\n\n`)) await once(res, 'drain', { signal });
         }
 
+        let stage: ChatStage = 'stream';
         let saved = false;
         let metering: ReturnType<typeof estimateUsage> | { model: string } = unusedChatUsage(options.model);
         try {
@@ -192,9 +197,11 @@ export function registerInternalChat(app: Express, provider: ChatProvider, optio
             res.flushHeaders();
             await event('ready', {});
             const social = conversationalReply(message);
-            const evidence = !social && retrieve ? await retrieve({ ...s, turn }, message, signal, history) : undefined;
+            stage = 'retrieval';
+            const evidence = !social && retrieve ? await retrieve({ ...s, turn }, message, signal, history, next => { stage = next; }) : undefined;
             const answer = social ?? (evidence?.citations.length ? undefined : noKnowledgeReply(message, settings));
             if (answer) {
+                stage = 'settlement';
                 await finish('completed', answer, metering);
                 saved = true;
                 if (evidence?.report) await event('retrieval', evidence.report);
@@ -204,6 +211,7 @@ export function registerInternalChat(app: Express, provider: ChatProvider, optio
             }
             if (evidence?.report) await event('retrieval', evidence.report);
             const output = privateOutputGuard([privatePolicy, settings.instructions], text => event('delta', { text }));
+            stage = 'provider';
             metering = { model: options.model };
             const result = await streamReply(provider, {
                 instructions: buildInstructions(business, settings.instructions, settings.contact, settings) + (evidence ? "\n" + evidence.instructions : ""),
@@ -211,27 +219,31 @@ export function registerInternalChat(app: Express, provider: ChatProvider, optio
                 maxOutput: options.maxOutput,
             }, signal, output.push, usage => {
                 metering = estimateUsage(usage, options.model, options.inputRate, options.outputRate);
-            });
+            }, () => { stage = 'stream'; });
+            stage = 'settlement';
             await finish('completed', result.answer, { ...metering, ...(evidence ? { citations: evidence.citations } : {}) });
             saved = true;
+            stage = 'stream';
             await output.flush();
             await event('done', { limited: result.limited });
         } catch (error) {
             const failure = disconnect.signal.aborted ? 'cancelled' : deadline.aborted ? 'timeout' : 'failed';
             if (!saved) {
                 // Reservations remain charged if finalization fails. Never retry a generated reply.
-                await finish(failure, null, metering).catch(async () => {
+                await finish(failure, null, metering).catch(async recoveryError => {
+                    reportChatFailure(res.locals.requestId, 'recovery', recoveryError);
                     if ('singleAttempt' in metering) {
-                        await rpc('ai_finish_unpublished', { tenant: s.tenant, bot: s.bot, thread: s.thread, turn, usage: metering }).catch(() => {});
+                        await rpc('ai_finish_unpublished', { tenant: s.tenant, bot: s.bot, thread: s.thread, turn, usage: metering })
+                            .catch(error => reportChatFailure(res.locals.requestId, 'recovery', error));
                     }
                 });
             }
             if (!res.destroyed && res.headersSent) {
-                const quota = error instanceof KnowledgeDiagnostic ? error.quotaError : undefined;
+                const diagnostic = reportChatFailure(res.locals.requestId, stage, error, deadline.aborted);
                 res.write(`event: error\ndata: ${JSON.stringify({
                     message: failure === 'timeout' ? 'The response timed out.'
-                        : quota?.message ?? 'The reply could not be saved or completed.',
-                    details: quota?.details,
+                        : 'The reply could not be saved or completed.',
+                    ...diagnostic,
                 })}\n\n`);
             }
         } finally {

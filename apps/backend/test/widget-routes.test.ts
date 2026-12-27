@@ -39,7 +39,7 @@ function fixture(nodeEnv: 'production' | 'test' = 'test', productionEnabled = fa
             if (args?.sid !== scope.session || args?.tenant !== scope.tenant || args?.uses_live !== visitor.live) throw new HttpError(404, 'Session unavailable');
             return { widget, publicId: scope.publicId, messages: [], privateSettings: 'private fixture' };
         }
-        if (name === 'widget_begin') return { turn, business: 'Fixture', history: [], settings: publishedSettings };
+        if (name === 'widget_begin' || name === 'widget_submit') return { turn, business: 'Fixture', history: [], settings: publishedSettings };
         return null;
     });
     const app = createApp({ ...environment, NODE_ENV: nodeEnv, PRODUCTION_WIDGET_ENABLED: productionEnabled ? 'true' : undefined }, async () => { throw new HttpError(401, 'Invalid or expired token'); }, undefined, instance => registerWidget(instance, {
@@ -176,8 +176,9 @@ describe('production support widget', () => {
         });
         const rpc = vi.fn(async (name: string, args?: Record<string, unknown>): Promise<unknown> => {
             if (name === 'widget_open') return { ...liveScope, widget };
+            if (name === 'ai_finish_unpublished') return null;
             if (name === 'widget_connection_status') return widget;
-            switch (args?.operation) {
+            switch (name === 'widget_submit' ? 'begin' : args?.operation) {
                 case 'enable_resume': return {};
                 case 'resume': return { publicId: scope.publicId };
                 case 'history': return { widget, publicId: scope.publicId, handling, status: 'open', streaming: false,
@@ -196,8 +197,8 @@ describe('production support widget', () => {
         return { app, provider, rpc };
     }
 
-    const send = (app: ReturnType<typeof createApp>) => request(app, 'POST', '/widget/v1/messages',
-        { ...header, Authorization: 'Bearer ' + tokens.issue(liveScope) }, { message: 'Hello' });
+    const send = (app: ReturnType<typeof createApp>, message = 'Hello') => request(app, 'POST', '/widget/v1/messages',
+        { ...header, Authorization: 'Bearer ' + tokens.issue(liveScope) }, { message });
     const reservation = (support: boolean, settings: object) => ({
         turn, business: 'Fixture', history: [], settings, ...(support ? { revision: 1 } : {}),
     });
@@ -206,6 +207,15 @@ describe('production support widget', () => {
         vi.unstubAllGlobals();
     });
 
+    const productionEnv = (support: boolean) => envSchema.parse({
+        ...environment, NODE_ENV: 'production', CORS_ORIGINS: origin,
+        PRODUCTION_WIDGET_ENABLED: 'true', PRODUCTION_HYBRID_RAG_ENABLED: 'true', PRODUCTION_KNOWLEDGE_ENABLED: 'true',
+        SUPPORT_WORKSPACE_ENABLED: String(support), PRODUCTION_WIDGET_SUPPORT_ENABLED: String(support),
+        PRODUCTION_WIDGET_SIGNING_KEY: secret, PRODUCTION_WIDGET_ORIGINS: origin,
+        SUPABASE_PRODUCTION_RPC_KEY: 'fixture-production-rpc-key', OPENAI_API_KEY: 'sk-fixture-not-a-real-token',
+        OPENAI_CHAT_MODEL: 'fixture', OPENAI_EMBEDDING_MODEL: 'fixture', OPENAI_MAX_OUTPUT_TOKENS: 512,
+        OPENAI_INPUT_USD_PER_MILLION: 1, OPENAI_OUTPUT_USD_PER_MILLION: 2, OPENAI_EMBEDDING_USD_PER_MILLION: 1,
+    });
     describe.each([false, true])('widget support enabled %s', support => {
         const setup = () => support ? supportFixture('ai') : fixture('production', true);
         it.each([{}, quotaFields, { monthlyUsd: 5 }])('accepts published settings with quota overrides %o', async overrides => {
@@ -253,6 +263,67 @@ describe('production support widget', () => {
             });
         });
 
+        it.each(['Tell me about ToolzStation', 'کمپنی کے بارے میں بتائیں', 'Company ke bare mein batao'])(
+            'retrieves published facts and settles a grounded answer for %s', async message => {
+                const env = productionEnv(support);
+                const calls: string[] = [];
+                const fetch = vi.fn(async (url: string, init: RequestInit) => {
+                    const name = url.split('/').at(-1)!;
+                    const body = JSON.parse(String(init.body));
+                    calls.push(name);
+                    if (name === 'widget_submit') return Response.json(reservation(support, publishedSettings));
+                    if (name === 'widget_hybrid_search') return Response.json(body.query_vector === null ? true :
+                        [{ documentId: turn, title: 'Company profile', text: 'Approved fixture', url: origin }]);
+                    if (name === 'widget_reserve') return Response.json(turn);
+                    if (name === 'support_widget') return Response.json(body.operation === 'guard' ? { active: true } : { accepted: true });
+                    return Response.json(null);
+                });
+                vi.stubGlobal('fetch', fetch);
+                const provider = vi.fn(async function* () {
+                    yield { type: 'delta' as const, text: 'Grounded reply [1]' };
+                    yield { type: 'done' as const, usage: { input_tokens: 20, output_tokens: 5 }, limited: false };
+                });
+                const embed = vi.fn().mockResolvedValue({ vectors: [Array(1536).fill(1)], tokens: 4 });
+                const app = createApp(env, undefined, undefined, createProductionWidget(env, provider, embed));
+                const wire = await send(app, message);
+                expect(wire).toContain('event: done');
+                expect(wire).toContain('Company profile');
+                expect(wire).not.toContain('Approved fixture');
+                expect(embed).toHaveBeenCalledOnce();
+                expect(provider).toHaveBeenCalledOnce();
+                expect(calls.filter(name => name === 'widget_reserve')).toHaveLength(2);
+                expect(calls).toContain('knowledge_embed_finish');
+                expect(calls.at(-1)).toBe(support ? 'support_widget' : 'widget_finish');
+            });
+        it('exposes the failing retrieval stage without leaking upstream details', async () => {
+            const env = productionEnv(support);
+            const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+            const fetch = vi.fn(async (url: string, init: RequestInit) => {
+                if (url.endsWith('widget_submit')) return Response.json(reservation(support, publishedSettings));
+                if (url.endsWith('widget_hybrid_search')) return Response.json({ secret: 'raw-private-data' });
+                const body = JSON.parse(String(init.body));
+                return Response.json(body.operation === 'guard' ? { active: true } : { accepted: true });
+            });
+            vi.stubGlobal('fetch', fetch);
+            const provider = vi.fn();
+            const app = createApp(env, undefined, undefined, createProductionWidget(env, provider, vi.fn()));
+            const wire = await send(app, 'Tell me about ToolzStation');
+            expect(wire).toContain('event: error');
+            expect(wire).toContain('"stage":"preflight"');
+            expect(wire).toContain('"code":"invalid_response"');
+            expect(wire).toContain('"requestId"');
+            expect(wire + JSON.stringify(log.mock.calls)).not.toContain('raw-private-data');
+            expect(provider).not.toHaveBeenCalled();
+            expect(String(fetch.mock.calls.at(-1)?.[1].body)).toContain('"inputTokens":0');
+        });
+        it('rejects duplicate deliveries before dispatch', async () => {
+            const { app, rpc } = setup();
+            rpc.mockResolvedValueOnce({ duplicate: true });
+            const wire = await send(app);
+            expect(wire).toMatch(/^HTTP\/1.1 409/);
+            expect(wire).toContain('duplicate_message');
+            expect(rpc).toHaveBeenCalledOnce();
+        });
         it('returns a quota denial with retry information before dispatch', async () => {
             const retryAt = '2099-01-01T00:00:00Z';
             const reason = 'ai_chat_daily_tokens';
@@ -261,15 +332,7 @@ describe('production support widget', () => {
                 ? Response.json({ limit: true, reason, detail })
                 : Response.json({ code: '54000', message: reason, details: detail }, { status: 500 }));
             vi.stubGlobal('fetch', fetch);
-            const env = envSchema.parse({
-                ...environment, NODE_ENV: 'production', CORS_ORIGINS: origin,
-                PRODUCTION_WIDGET_ENABLED: 'true', PRODUCTION_HYBRID_RAG_ENABLED: 'true', PRODUCTION_KNOWLEDGE_ENABLED: 'true',
-                SUPPORT_WORKSPACE_ENABLED: String(support), PRODUCTION_WIDGET_SUPPORT_ENABLED: String(support),
-                PRODUCTION_WIDGET_SIGNING_KEY: secret, PRODUCTION_WIDGET_ORIGINS: origin,
-                SUPABASE_PRODUCTION_RPC_KEY: 'fixture-production-rpc-key', OPENAI_API_KEY: 'sk-fixture-not-a-real-token',
-                OPENAI_CHAT_MODEL: 'fixture', OPENAI_EMBEDDING_MODEL: 'fixture', OPENAI_MAX_OUTPUT_TOKENS: 512,
-                OPENAI_INPUT_USD_PER_MILLION: 1, OPENAI_OUTPUT_USD_PER_MILLION: 2, OPENAI_EMBEDDING_USD_PER_MILLION: 1,
-            });
+            const env = productionEnv(support);
             const provider = vi.fn();
             const app = createApp(env, undefined, undefined, createProductionWidget(env, provider, vi.fn()));
             const wire = await send(app);
@@ -279,7 +342,7 @@ describe('production support widget', () => {
             expect(wire).toContain(retryAt);
             expect(wire).not.toContain('private-value');
             expect(fetch).toHaveBeenCalledTimes(1);
-            expect(String(fetch.mock.calls[0][0])).toContain(support ? '/rpc/support_widget' : '/rpc/widget_begin');
+            expect(String(fetch.mock.calls[0][0])).toContain('/rpc/widget_submit');
             expect(provider).not.toHaveBeenCalled();
         });
     });

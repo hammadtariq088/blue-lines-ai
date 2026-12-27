@@ -3,6 +3,7 @@ import { z } from 'zod';
 export const DEFAULT_KNOWLEDGE_MIN_SIMILARITY = 0.72;
 export const knowledgeSimilarity = z.number().min(0.3).max(1);
 export const privateChatMessage = z.object({ message: z.string().trim().min(1).max(2000) }).strict();
+export const widgetChatMessage = privateChatMessage.extend({ requestId: z.uuid().optional() });
 
 const count = z.number().int().nonnegative();
 const matches = count.max(3);

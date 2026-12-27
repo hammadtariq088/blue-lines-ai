@@ -6,11 +6,11 @@ import cors from 'cors';
 import { rateLimit } from 'express-rate-limit';
 import { createClient } from '@supabase/supabase-js';
 import { z } from 'zod';
-import { DEFAULT_KNOWLEDGE_MIN_SIMILARITY, empty, leadForm, leadSubmission, privateChatMessage, widgetSettings, wooCartIntent, wooConsent, wooInteraction, WIDGET_ASSET_PATH, WIDGET_VERSION } from '@blue-lines/shared';
+import { DEFAULT_KNOWLEDGE_MIN_SIMILARITY, empty, leadForm, leadSubmission, widgetChatMessage, widgetSettings, wooCartIntent, wooConsent, wooInteraction, WIDGET_ASSET_PATH, WIDGET_VERSION } from '@blue-lines/shared';
 import type { Env } from '../env.js';
 import { HttpError } from '../http-error.js';
 import { chatQuotaError } from '../chat/quota.js';
-import { KnowledgeDiagnostic } from '../knowledge/diagnostics.js';
+import { reportChatFailure, type ChatStage } from '../chat/diagnostics.js';
 import { reportQuotaCheckViolation } from '../chat/constraint-diagnostics.js';
 import { reservationSchema } from '../chat/routes.js';
 import type { ChatProvider, EmbedProvider } from '../chat/openai.js';
@@ -38,7 +38,7 @@ const citation = z.object({ id: z.number().int().min(1).max(3), title: z.string(
     url: z.string().max(1800).nullable(), documentReference: z.number().int().min(1).max(3).optional() });
 const publicBot = z.object({ botId: z.uuid() }).strict();
 const previousWidgetVersion = '0.6.1';
-const connection = publicBot.extend({ widgetVersion: z.enum([WIDGET_VERSION, '0.7.0', previousWidgetVersion]).optional() });
+const connection = publicBot.extend({ widgetVersion: z.enum([WIDGET_VERSION, '0.8.0', '0.7.0', previousWidgetVersion]).optional() });
 const supportReservation = reservationSchema.extend({ revision: z.number().int().nonnegative() });
 const supportDenial = z.strictObject({ limit: z.literal(true), reason: z.string().optional(), detail: z.string().nullish() });
 const supportHandoff = z.strictObject({ handling: z.enum(['requested', 'human']) });
@@ -99,7 +99,8 @@ export function registerWidget(app: Express, options: Options, rpc: Rpc) {
         res.end(`event: done\ndata: ${JSON.stringify(data)}\n\n`);
     };
     if (options.assetDir) {
-        for (const [path, file] of [[WIDGET_ASSET_PATH, 'widget.js'], ['/widget/assets/0.7.0/widget.js', 'legacy/0.7.0.js'],
+        for (const [path, file] of [[WIDGET_ASSET_PATH, 'widget.js'], ['/widget/assets/0.8.0/widget.js', 'legacy/0.8.0.js'],
+            ['/widget/assets/0.7.0/widget.js', 'legacy/0.7.0.js'],
             [`/widget/assets/${previousWidgetVersion}/widget.js`, `legacy/${previousWidgetVersion}.js`]]) {
             app.get(path, cors({ origin: options.origins, methods: ['GET', 'HEAD'] }), (_req, res, next) => {
                 res.vary('Origin');
@@ -214,18 +215,31 @@ export function registerWidget(app: Express, options: Options, rpc: Rpc) {
         });
     }
     app.post(root + '/messages', async (req, res) => {
-        const { message } = privateChatMessage.parse(req.body);
+        const { message, requestId } = widgetChatMessage.parse(req.body);
         const scope = visitor(res);
         const args = scopeArgs(scope);
         const disconnect = new AbortController();
         res.once('close', () => disconnect.abort());
         const fingerprint = tokens.fingerprint(req.ip ?? 'unknown');
-        const raw = support
-            ? await widgetSupport(scope, 'begin', { message, fingerprint, outputLimit: options.maxOutput })
-            : await rpc('widget_begin', { ...args, message, fingerprint, output_limit: options.maxOutput, project_limit: null });
+        let raw: unknown;
+        try {
+            raw = live
+                ? await rpc('widget_submit', { ...args, support, request_id: requestId ?? null, message, fingerprint, output_limit: options.maxOutput })
+                : await rpc('widget_begin', { ...args, message, fingerprint, output_limit: options.maxOutput, project_limit: null });
+        } catch (error) {
+            reportChatFailure(res.locals.requestId, 'reservation', error);
+            throw error;
+        }
+        if (z.strictObject({ duplicate: z.literal(true) }).safeParse(raw).success) {
+            throw new HttpError(409, 'This message was already received. Refresh the conversation.', { code: 'duplicate_message' });
+        }
         if (support) {
             const denial = supportDenial.safeParse(raw);
-            if (denial.success) throw chatQuotaError(denial.data.reason, denial.data.detail ?? undefined);
+            if (denial.success) {
+                const error = chatQuotaError(denial.data.reason, denial.data.detail ?? undefined);
+                reportChatFailure(res.locals.requestId, 'reservation', error);
+                throw error;
+            }
             const handoff = supportHandoff.safeParse(raw);
             if (handoff.success) { sendState(res, handoff.data); return; }
         }
@@ -235,14 +249,17 @@ export function registerWidget(app: Express, options: Options, rpc: Rpc) {
             const known = reservationSchema.pick({ turn: true }).safeParse(raw);
             if (known.success) await rpc('ai_finish_unpublished', {
                 tenant: scope.tenant, bot: scope.bot, thread: scope.session, turn: known.data.turn, usage: unusedChatUsage(options.model),
-            }).catch(() => {});
+            }).catch(error => reportChatFailure(res.locals.requestId, 'recovery', error));
             throw new HttpError(503, 'Published assistant unavailable');
         }
         const { turn, business, settings, history: prior } = data.data;
         const revision = 'revision' in data.data ? data.data.revision : undefined;
+        let stage: ChatStage = 'stream';
+        const setStage = (next: ChatStage) => { stage = next; };
         const deadline = AbortSignal.timeout(30_000);
+        const guardFailure = new AbortController();
         const handoff = new AbortController();
-        const signal = AbortSignal.any([deadline, disconnect.signal, handoff.signal]);
+        const signal = AbortSignal.any([deadline, disconnect.signal, handoff.signal, guardFailure.signal]);
         const guardTurn = async () => {
             if (!support) return;
             const result = z.object({ active: z.boolean() }).parse(
@@ -256,8 +273,8 @@ export function registerWidget(app: Express, options: Options, rpc: Rpc) {
                     await delay(1500, undefined, { signal });
                     await guardTurn();
                 }
-            } catch {
-                if (!signal.aborted) handoff.abort();
+            } catch (error) {
+                if (!signal.aborted) guardFailure.abort(error);
             }
         };
         const finish = async (result: string, answer: string | null, usage: unknown, fallback?: boolean) => {
@@ -280,14 +297,18 @@ export function registerWidget(app: Express, options: Options, rpc: Rpc) {
             res.set({ 'Content-Type': 'text/event-stream; charset=utf-8', 'X-Accel-Buffering': 'no', 'Cache-Control': 'no-store, no-transform' });
             res.flushHeaders();
             await send('ready', {});
+            stage = 'support-guard';
             await guardTurn();
             const social = conversationalReply(message);
             if (support) void watch();
+            stage = 'catalog';
             const shopping = !social && options.shopping && live
                 ? await shopTurn(message, prior, settings.language, filters => rpc('woo_widget', { ...args, filters }, signal),
                     options.shopping, signal, query => options.shopping!.embed?.(scope, turn, query, signal) ?? Promise.reject()) : undefined;
             if (shopping) {
+                stage = 'support-guard';
                 await guardTurn();
+                stage = 'settlement';
                 const accepted = await finish('completed', shopping.answer, metering, false);
                 saved = true;
                 if (!accepted) handoff.abort();
@@ -296,26 +317,32 @@ export function registerWidget(app: Express, options: Options, rpc: Rpc) {
                     turn, searched: shopping.searched ?? false, products: shopping.products?.map(p => p.id) ?? [],
                     checkout: shopping.commerce?.action === 'checkout',
                 }).catch(() => false) === true;
+                stage = 'stream';
                 await send('delta', { text: shopping.answer });
-                await send('done', { citations: [], products: shopping.products, commerce: shopping.commerce,
+                await send('done', { citations: [], products: shopping.products, commerce: shopping.commerce, nextPage: shopping.nextPage,
                     analytics: typeof optedIn === 'boolean' ? { enabled: optedIn, turn: tracked ? turn : undefined } : undefined });
                 return;
             }
+            stage = 'retrieval';
             const evidence = !social && options.retrieve ? await options.retrieve(scope, turn)(
-                { tenant: scope.tenant, site: scope.site, bot: scope.bot, actor: scope.session, thread: scope.session, turn }, message, signal, prior,
+                { tenant: scope.tenant, site: scope.site, bot: scope.bot, actor: scope.session, thread: scope.session, turn }, message, signal, prior, setStage,
             ) : undefined;
             const answer = social ?? ((evidence || options.provider) && !evidence?.citations.length
                 ? noKnowledgeReply(message, settings) : undefined);
             if (answer) {
+                stage = 'settlement';
                 const accepted = await finish('completed', answer, metering, social ? undefined : true);
                 saved = true;
                 if (!accepted) handoff.abort();
+                stage = 'stream';
                 await send('delta', { text: answer });
                 await send('done', { citations: [] });
                 return;
             }
             const guard = privateOutputGuard([privatePolicy, settings.instructions], text => send('delta', { text }));
+            stage = 'support-guard';
             await guardTurn();
+            stage = 'provider';
             metering = { model: options.model };
             const result = await streamReply(options.provider ?? mockReply(settings.language), {
                 instructions: buildInstructions(business, settings.instructions, settings.contact, settings) + '\n' + (evidence?.instructions ?? ''),
@@ -323,7 +350,8 @@ export function registerWidget(app: Express, options: Options, rpc: Rpc) {
                 maxOutput: options.maxOutput,
             }, signal, guard.push, usage => {
                 metering = estimateUsage(usage, options.model, options.inputRate, options.outputRate);
-            });
+            }, () => setStage('stream'));
+            stage = 'settlement';
             const citations = evidence?.citations ?? [];
             const accepted = await finish('completed', result.answer, { ...metering, citations }, false);
             saved = true;
@@ -331,20 +359,24 @@ export function registerWidget(app: Express, options: Options, rpc: Rpc) {
                 handoff.abort();
                 signal.throwIfAborted();
             }
+            stage = 'stream';
             await guard.flush();
             await send('done', { citations, limited: result.limited });
         } catch (error) {
-            const quota = error instanceof KnowledgeDiagnostic ? error.quotaError : error instanceof HttpError ? error : undefined;
+            const failure = !handoff.signal.aborted && !disconnect.signal.aborted
+                ? reportChatFailure(res.locals.requestId, guardFailure.signal.aborted ? 'support-guard' : stage,
+                    guardFailure.signal.reason ?? error, deadline.aborted) : undefined;
             if (!saved) await finish(disconnect.signal.aborted || handoff.signal.aborted ? 'cancelled' : deadline.aborted ? 'timeout' : 'failed',
-                null, metering).catch(async () => {
+                null, metering).catch(async recoveryError => {
+                    reportChatFailure(res.locals.requestId, 'recovery', recoveryError);
                     if ('singleAttempt' in metering) {
                         await rpc('ai_finish_unpublished', {
                             tenant: scope.tenant, bot: scope.bot, thread: scope.session, turn, usage: metering,
-                        }).catch(() => {});
+                        }).catch(error => reportChatFailure(res.locals.requestId, 'recovery', error));
                     }
                 });
             if (!res.destroyed && res.headersSent) res.write(handoff.signal.aborted
-                ? 'event: done\ndata: {"interrupted":true}\n\n' : `event: error\ndata: ${JSON.stringify({ details: quota?.details })}\n\n`);
+                ? 'event: done\ndata: {"interrupted":true}\n\n' : `event: error\ndata: ${JSON.stringify(failure)}\n\n`);
         } finally { disconnect.abort(); res.end(); }
     });
     app.use(root, (_req, _res, next) => next(new HttpError(404, 'Widget route not found')));

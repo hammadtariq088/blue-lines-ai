@@ -10,6 +10,7 @@ class Element {
         this.classList = { add() {}, remove() {} };
     }
     set textContent(value) { this.valueText = value ?? ''; this.children = []; }
+    get childNodes() { return this.children; }
     get textContent() { return (this.valueText ?? '') + this.children.map(x => x.textContent).join(''); }
     append(...parts) { for (const part of parts) if (part) { part.parentElement = this; this.children.push(part); } }
     replaceChildren(...parts) { this.textContent = ''; this.append(...parts); }

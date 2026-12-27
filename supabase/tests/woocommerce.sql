@@ -95,6 +95,14 @@ insert into public.chatbots(id,organization_id,website_id,name,status,published_
  ('99400000-0000-4000-8000-000000000001','99100000-0000-4000-8000-000000000001',
   '99200000-0000-4000-8000-000000000001','Woo fixture','active',now(),'{}','{}');
 update private.woo_connections set chatbot_id='99400000-0000-4000-8000-000000000001';
+update private.woo_connections set exclusions='{47}' where id='99300000-0000-4000-8000-000000000001';
+insert into private.woo_products(organization_id,website_id,connection_id,product_id,product,price,max_price,stock,
+    search_document,synced_at,generation)
+select organization_id,website_id,id,n,jsonb_build_object('id',n,'title','Fixture '||n,'currency',currency,
+    'sku','SKU-'||n,'categories',jsonb_build_array('Tools'),'variations','[]'::jsonb),n,n,
+    case when n=48 then 'outofstock' else 'instock' end,to_tsvector('simple','Fixture '||n),
+    case when n=49 then now()-interval '9 days' else now() end,gen_random_uuid()
+from private.woo_connections cross join generate_series(42,49) n where id='99300000-0000-4000-8000-000000000001';
 insert into private.widget_sessions(id,organization_id,website_id,chatbot_id,origin,live,published_at) values
  ('99500000-0000-4000-8000-000000000001','99100000-0000-4000-8000-000000000001',
   '99200000-0000-4000-8000-000000000001','99400000-0000-4000-8000-000000000001','https://woo.example.com',true,now());
@@ -105,8 +113,22 @@ set local role service_role;
 do $$
 declare tenant uuid := '99100000-0000-4000-8000-000000000001'; site uuid := '99200000-0000-4000-8000-000000000001';
     bot uuid := '99400000-0000-4000-8000-000000000001'; sid uuid := '99500000-0000-4000-8000-000000000001';
-    ref jsonb := '{"turn":"99600000-0000-4000-8000-000000000001"}'; origin text := 'https://woo.example.com';
+    ref jsonb := '{"turn":"99600000-0000-4000-8000-000000000001"}'; origin text := 'https://woo.example.com'; page jsonb;
 begin
+    page := public.woo_widget(sid,tenant,site,bot,origin,true,'{"q":"","page":1,"sort":"priceDesc"}');
+    if page->'ids' is distinct from '[46,45,44]' or page->'hasMore' is distinct from 'true' then
+        raise exception 'First public page incorrect';
+    end if;
+    page := public.woo_widget(sid,tenant,site,bot,origin,true,'{"q":"","page":2,"sort":"priceDesc"}');
+    if page->'ids' is distinct from '[43,42]' or page->'hasMore' is distinct from 'false' then
+        raise exception 'Second public page incorrect';
+    end if;
+    page := public.woo_widget(sid,tenant,site,bot,origin,true,'{"q":"","category":"Tools","maxPrice":"43","stock":"instock"}');
+    if page->'ids' is distinct from '[42,43]' then raise exception 'Price and category filters failed'; end if;
+    page := public.woo_widget(sid,tenant,site,bot,origin,true,'{"q":"SKU-42","exactSku":true}');
+    if page->'ids' is distinct from '[42]' then raise exception 'SKU match failed'; end if;
+    page := public.woo_widget(sid,tenant,site,bot,origin,true,'{"q":"fixtures 42"}');
+    if page->'ids' is distinct from '[42]' then raise exception 'Plural product name did not match'; end if;
     if public.woo_activity(sid,tenant,site,bot,origin,true,'reply',ref || '{"searched":true,"products":[42],"checkout":true}') then
         raise exception 'Shopping analytics recorded before consent';
     end if;

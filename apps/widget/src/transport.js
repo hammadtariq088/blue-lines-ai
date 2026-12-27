@@ -24,7 +24,10 @@ export async function readEvents(body, signal, onDelta) {
                 const text = lines.filter(line => line.startsWith('data:')).map(line => line.slice(5).trimStart()).join('\n');
                 const data = text ? JSON.parse(text) : {};
                 if (event === 'delta' && typeof data.text === 'string') onDelta(data.text);
-                if (event === 'error') throw new Error('Reply failed');
+                if (event === 'error') throw Object.assign(new Error('Reply failed'), {
+                    requestId: data.requestId, stage: data.stage, code: data.details?.code ?? data.code,
+                    status: data.details?.code && data.details.code !== 'ai_policy_missing' ? 429 : 503,
+                });
                 if (event === 'done') return data;
             }
             if (buffer.length > 64000) throw new Error('Invalid reply');
@@ -39,8 +42,10 @@ export function httpTransport(base, botId, storage, fetcher = fetch) {
     const key = `blai:1:${base}:${botId}`;
     let token = '';
     let resume = '';
+    let pending;
     try { token = storage?.getItem(key) ?? ''; resume = storage?.getItem(key + ':resume') ?? ''; } catch { /* Storage can be blocked. */ }
     function remember(value) {
+        if (!value) pending = undefined;
         token = value;
         try {
             if (value) storage?.setItem(key, value);
@@ -70,7 +75,12 @@ export function httpTransport(base, botId, storage, fetcher = fetch) {
             remember(data.token);
             return request(path, method, signal, payload, false);
         }
-        if (!response.ok) throw Object.assign(new Error('Widget request failed'), { status: response.status });
+        if (!response.ok) {
+            const body = await response.json().catch(() => null);
+            if (body?.error?.details?.code === 'duplicate_message') pending = undefined;
+            throw Object.assign(new Error('Widget request failed'), { status: response.status,
+                requestId: body?.error?.requestId, code: body?.error?.details?.code });
+        }
         return response;
     }
     async function init(signal) {
@@ -116,9 +126,12 @@ export function httpTransport(base, botId, storage, fetcher = fetch) {
             return init(signal);
         },
         async send(message, signal, onDelta) {
-            const response = await request('/messages', 'POST', signal, { message });
+            if (pending?.message !== message) pending = { message, requestId: globalThis.crypto?.randomUUID?.() };
+            const response = await request('/messages', 'POST', signal, pending);
             if (!response.headers.get('Content-Type')?.startsWith('text/event-stream')) throw new Error('Unexpected chat response');
-            return readEvents(response.body, signal, onDelta);
+            const result = await readEvents(response.body, signal, onDelta);
+            pending = undefined;
+            return result;
         },
     };
 }

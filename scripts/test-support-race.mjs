@@ -28,7 +28,18 @@ export async function checkSupportRace(client, connectionString) {
         const widget = (db, operation, payload) => db.query(
             'select public.support_widget($1,$2,$3,$4,$5,true,$6,$7) as result',
             [thread, tenant, site, bot, origin, operation, payload]);
-        const begin = await widget(client, 'begin', { message: 'Race fixture', fingerprint, outputLimit: 512, projectLimit: 10000000 });
+        const key = randomUUID();
+        const submit = db => db.query(
+            "select public.widget_submit($1,$2,$3,$4,$5,true,true,$6,$7,'Race fixture',512) as result",
+            [thread, tenant, site, bot, origin, key, fingerprint]);
+        const deliveries = await Promise.all([submit(client), submit(connection)]);
+        assert.equal(deliveries.filter(row => row.rows[0].result.duplicate).length, 1);
+        const begin = deliveries.find(row => row.rows[0].result.turn);
+        const counts = await client.query(`select
+            (select count(*) from private.widget_messages where organization_id=$1 and session_id=$2) as messages,
+            (select count(*) from private.chat_test_turns where organization_id=$1 and conversation_id=$2) as reservations`,
+            [tenant, thread]);
+        assert.deepEqual(counts.rows[0], { messages: '1', reservations: '1' });
         const { turn, revision } = begin.rows[0].result;
         await client.query('begin');
         await client.query('set local role authenticated');

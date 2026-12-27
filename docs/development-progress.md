@@ -161,3 +161,9 @@ Lint, typecheck, all 137 workspace tests and all builds passed. The full databas
 Both widget begin paths returned quota overrides that the strict backend settings schema rejected with `unrecognized_keys`. The reservation parser now uses the builder’s optional validators for `knowledgeDailyTokens`, `catalogDailyTokens` and `monthlyUsd`. Legacy snapshots inherit the database policy defaults. Support handoffs and quota denials are handled before reservation validation. Invalid reservations log the request ID, safe field paths and issue codes. A known turn is settled at zero before dispatch.
 
 Lint, typecheck, all 148 workspace tests, builds and the database suite passed against the upgraded disposable PostgreSQL 17.12 fixture with pgvector and local Supabase schemas. The fix requires an API rollout only. Production and paid provider calls were outside this verification.
+
+## Widget catalog browsing and delivery
+
+Removed generic browsing words from product searches, added price, stock, category and sorting filters, and enabled bounded public pagination. Product requests prioritize the authorized catalog. Company and policy requests retain published knowledge retrieval. Session-scoped request IDs prevent duplicate visitor messages and reservations. Streaming failures now retain a safe request reference and stage, including failed support checks.
+
+Lint, typecheck, 176 workspace tests, production builds, the widget DOM smoke test and WordPress packaging passed. The native PostgreSQL 17.12 regression suite passed with pgvector and disposable Supabase Auth, role and Storage fixtures, including concurrent duplicate delivery and support takeover. Hosted ToolzStation and live provider responses remain unverified. See [widget rollout and diagnostics](widget.md).

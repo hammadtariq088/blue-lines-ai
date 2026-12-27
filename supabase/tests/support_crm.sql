@@ -77,7 +77,9 @@ begin
         raise exception 'Separate site reached widget';
     exception when no_data_found then null; end;
     request := request||jsonb_build_object('fingerprint',fingerprint);
-    turn := public.support_widget(sid,tenant,site,bot,origin,true,'begin',request);
+    turn := public.widget_submit(sid,tenant,site,bot,origin,true,true,public_id,fingerprint,request->>'message',512);
+    if public.widget_submit(sid,tenant,site,bot,origin,true,true,public_id,fingerprint,request->>'message',512)
+        is distinct from '{"duplicate":true}'::jsonb then raise exception 'Duplicate support delivery'; end if;
     if not (turn ? 'turn') or jsonb_typeof(turn->'revision') is distinct from 'number'
        or not (turn->'settings' @> '{"knowledgeDailyTokens":42000,"catalogDailyTokens":21000,"monthlyUsd":12.5}')
        or turn->'settings' ? 'knowledgeSourceIds' then

@@ -24,6 +24,7 @@ await mkdir(new URL('legacy/', dist), { recursive: true });
 for (const [version, expected] of Object.entries({
     '0.6.1': 'sCXj144RwhnHe7tLXsPYhqXpF2ntkypEDcPfTGwbfE4=',
     '0.7.0': 'G0kQJMyq4nd1Ta2O6+R0qbhjfZQEUd1tmKeukAM1WaQ=',
+    '0.8.0': 'QhKaj6S1q88TA+wAf2Xwo9sXx0cslqDYve+J5Ve2TDU=',
 })) {
     const legacy = gunzipSync(await readFile(new URL(`../releases/${version}/widget.js.gz`, import.meta.url)));
     if (createHash('sha256').update(legacy).digest('base64') !== expected) throw new Error('Archived widget digest mismatch');

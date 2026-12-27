@@ -2,7 +2,7 @@
 /**
  * Plugin Name: Blue Lines AI Chat
  * Description: Connects an approved Blue Lines AI chatbot to the front end of your WordPress site.
- * Version: 0.3.0
+ * Version: 0.4.0
  * Author: Blue Lines Tech
  * Text Domain: blue-lines-ai-chat
  * Requires at least: 6.3
@@ -16,7 +16,7 @@ defined( 'ABSPATH' ) || exit;
 require_once __DIR__ . '/widget-release.php';
 
 final class Plugin {
-	const VERSION = '0.3.0';
+	const VERSION = '0.4.0';
 	const OPTION = 'blue_lines_ai_chat';
 	const GROUP = 'blue_lines_ai_chat_settings';
 	const SLUG = 'blue-lines-ai-chat';

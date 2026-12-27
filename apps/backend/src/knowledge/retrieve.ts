@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { retrievalReport, safeKnowledgeUrl, type RetrievalReport, type SourceCitation } from '@blue-lines/shared';
 import type { InputMessage } from '../chat/openai.js';
+import type { ChatStage } from '../chat/diagnostics.js';
 import { retrievalQuery } from './query.js';
 import type { EmbedScope, KnowledgeStore, meteredEmbeddings } from './store.js';
 
@@ -10,12 +11,14 @@ const matches = z.array(z.object({
 })).max(3);
 const inventoryReport = z.object({ report: retrievalReport });
 const searchReport = inventoryReport.extend({ passages: matches });
-export type Retrieve = (scope: EmbedScope & { thread: string }, query: string, signal: AbortSignal, history?: readonly InputMessage[]) =>
+export type Retrieve = (scope: EmbedScope & { thread: string }, query: string, signal: AbortSignal, history?: readonly InputMessage[],
+    stage?: (stage: ChatStage) => void) =>
     Promise<{ instructions: string; input?: string; citations: SourceCitation[]; report?: RetrievalReport }>;
 
 export function createRetrieval(store: Pick<KnowledgeStore, 'rpc'>, meter: Pick<ReturnType<typeof meteredEmbeddings>, 'embed' | 'context'>,
     model: string, threshold: number, mode: 'private' | 'widget' = 'private'): Retrieve {
-    return async (scope, query, signal, history = []) => {
+    return async (scope, query, signal, history = [], stage) => {
+        stage?.('preflight');
         const params = { tenant: scope.tenant, site: scope.site, actor: scope.actor, bot: scope.bot, thread: scope.thread,
             embedding_model: model, threshold };
         const inventory = mode === 'private'
@@ -27,7 +30,9 @@ export function createRetrieval(store: Pick<KnowledgeStore, 'rpc'>, meter: Pick<
             return { instructions: '', citations: [], ...(preflight ? { report: preflight } : {}) };
         }
         const search = retrievalQuery(query, history);
+        stage?.('embedding');
         const [vector] = await meter.embed(scope, [search.embedding], signal);
+        stage?.('search');
         const result = await store.rpc('knowledge_hybrid_search', {
             ...params, query_vector: JSON.stringify(vector), query_text: search.keywords,
         }, signal);
@@ -51,6 +56,7 @@ export function createRetrieval(store: Pick<KnowledgeStore, 'rpc'>, meter: Pick<
             'Do not rely on prices, availability, or policies outside the evidence. If evidence is insufficient, say so and offer the approved human contact.',
         ].join('\n');
         const input = JSON.stringify({ question: query, approvedReferences: rows.map(({ text }, i) => ({ reference: i + 1, text })) });
+        stage?.('context');
         await meter.context(scope, instructions + input, signal);
         return { instructions, input, citations, ...diagnostics };
     };

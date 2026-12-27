@@ -93,6 +93,16 @@ begin
         raise exception 'Transcript isolation failed';
     end if;
     perform public.widget_session(one,tenant,site,bot,origin,true,'close');
+    raw := public.widget_submit(two,tenant,site,bot,origin,true,false,base,anon_hash,'Retry fixture',512);
+    mark := (raw->>'turn')::uuid;
+    perform public.widget_finish(two,tenant,site,bot,origin,true,mark,'failed',null,'{"singleAttempt":true}');
+    if public.widget_submit(two,tenant,site,bot,origin,true,false,base,anon_hash,'Retry fixture',512)
+        is distinct from '{"duplicate":true}'::jsonb or
+        public.widget_submit(two,tenant,site,bot,origin,true,false,null,anon_hash,'Retry fixture',512)
+        is distinct from '{"duplicate":true}'::jsonb or
+        jsonb_array_length(public.widget_session(two,tenant,site,bot,origin,true,'history')->'messages')<>1 then
+        raise exception 'A failed message was submitted twice';
+    end if;
     begin
         perform public.widget_session(one,tenant,site,bot,origin,true,'history');
         raise exception 'Closed widget session was replayed';

@@ -97,6 +97,22 @@ test('transport never resends a failed request and rejects cross-bot resume toke
     assert.equal(calls[2][1].headers.get('Authorization'), 'Bearer test-token');
 });
 
+test('a manual retry reuses the delivery key and keeps the safe error reference', async () => {
+    const requests = [];
+    const requestId = '71f6355d-b2ff-41e5-ad72-2288884eb930';
+    const transport = httpTransport('https://widget.example', 'bot', undefined, async (_url, init) => {
+        requests.push(JSON.parse(init.body));
+        return new globalThis.Response('event: error\ndata: ' + JSON.stringify({ requestId, stage: 'context',
+            details: { code: 'ai_chat_daily_tokens' } }) + '\n\n', { headers: { 'content-type': 'text/event-stream' } });
+    });
+    const send = () => transport.send('hello', new globalThis.AbortController().signal, () => {});
+    await assert.rejects(send(), { requestId, stage: 'context', status: 429, code: 'ai_chat_daily_tokens' });
+    await assert.rejects(send());
+    assert.equal(requests.length, 2);
+    assert.match(requests[0].requestId, /^[a-f0-9-]{36}$/);
+    assert.deepEqual(requests[0], requests[1]);
+});
+
 test('product cards show precise amounts and ignore external product images', () => {
     const doc = { ...fakeDocument(), defaultView: { location: new URL('https://store.example.com') } };
     const result = productCards(doc, [{ id: 42, title: '<b>Fixture product</b>', price: '15.25', maxPrice: '15.25',

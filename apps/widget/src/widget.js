@@ -458,7 +458,8 @@ function mount(script, registry, key, transport, languageHint) {
     }
     function requestError(error) {
         if (doc.defaultView.navigator.onLine === false) return locale.offline;
-        return error?.status === 429 ? locale.limited : locale.error;
+        const notice = error?.status === 429 ? locale.limited : locale.error;
+        return /^[a-f0-9-]{36}$/i.test(error?.requestId) ? notice + ' · ' + error.requestId : notice;
     }
     async function open(resetHistory = false) {
         if (busy) return;
@@ -489,7 +490,7 @@ function mount(script, registry, key, transport, languageHint) {
         busyState(true, true);
         if (showing) stop.focus();
         input.value = '';
-        bubble('user', message);
+        const outgoing = bubble('user', message);
         const human = state?.handling === 'human' || state?.handling === 'requested';
         const response = human ? undefined : bubble('assistant');
         response?.replaceChildren();
@@ -523,6 +524,12 @@ function mount(script, registry, key, transport, languageHint) {
                 };
                 if (Array.isArray(done.products) && done.products.length)
                     content.append(productCards(doc, done.products, action === 'products' ? cart : undefined, track));
+                if (Number.isInteger(done.nextPage) && done.nextPage > 1 && done.nextPage <= 500) {
+                    const next = el(doc, 'button', (widget.language === 'ur' ? 'صفحہ ' : 'Page ') + done.nextPage, 'plain');
+                    next.type = 'button';
+                    next.addEventListener('click', () => submit(message.replace(/\s+(?:page|صفحہ)\s*\d+[?.؟!]*$/iu, '') + ' page ' + done.nextPage));
+                    content.append(next);
+                }
                 const commerceLink = cart.link(action);
                 if (commerceLink) {
                     if (action === 'checkout') commerceLink.addEventListener('click', () => track('checkout'));
@@ -554,9 +561,16 @@ function mount(script, registry, key, transport, languageHint) {
                 status(locale.answered);
             }
         } catch (error) {
-            if (!output || state?.support) {
-                response?.parentElement.remove();
-                if (!controllerNow.signal.aborted) input.value = message;
+            response?.parentElement.remove();
+            outgoing.parentElement.remove();
+            if (!controllerNow.signal.aborted && error?.code !== 'duplicate_message') input.value = message;
+            if (error?.code === 'duplicate_message') {
+                try {
+                    messagesKey = '';
+                    updateHistory(await transport.history(AbortSignal.timeout(5000)));
+                    status('');
+                } catch { status(requestError(error)); }
+                return;
             }
             status(controllerNow.signal.aborted ? locale.stopped : requestError(error));
             if ([401,404].includes(error?.status)) { ready = false; retry.hidden = false; }

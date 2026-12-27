@@ -1,7 +1,7 @@
 === Blue Lines AI Chat ===
 Requires at least: 6.3
 Requires PHP: 7.4
-Stable tag: 0.3.0
+Stable tag: 0.4.0
 
 Connect a saved Blue Lines AI chatbot to the front end of WordPress.
 

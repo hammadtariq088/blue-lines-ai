@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { wooOrigin, wooSearch } from '@blue-lines/shared';
 import { amount, catalogPage, probeWoo, publicCatalog, publicVariations, storeLink } from '../src/woocommerce/catalog.js';
 import { wooClient } from '../src/woocommerce/client.js';
+import * as storeClient from '../src/woocommerce/client.js';
 import { authenticDelivery } from '../src/woocommerce/routes.js';
 import { shoppingQuery, shopTurn, withinBudget } from '../src/woocommerce/shopping.js';
 
@@ -82,6 +83,44 @@ describe('WooCommerce transport and public boundaries', () => {
 });
 
 describe('Shopping intent and exact prices', () => {
+    it('rechecks live stock and price and keeps only authorized cards on a bounded page', async () => {
+        const row = { ...publicRow, prices: { ...publicRow.prices, currency_code: 'USD', price: '1999' } };
+        const client = vi.spyOn(storeClient, 'wooClient').mockReturnValue(async () => ({ body: [
+            row, { ...row, id: 43, is_in_stock: false }, { ...row, id: 44, prices: { ...row.prices, price: '2001' } },
+        ] }));
+        const resolve = vi.fn(async () => ({ origin, currency: 'USD', cards: true, cart: true, inStockOnly: true,
+            orderTracking: false, semanticAvailable: false, ids: [42,43,44], hasMore: true }));
+        try {
+            const result = await shopTurn('Show me products under $20.', [], 'en', resolve, { cart: true, order: false }, signal);
+            expect(resolve).toHaveBeenCalledWith(expect.objectContaining({ q: '', maxPrice: '20', page: 1 }));
+            expect(result).toMatchObject({ nextPage: 2, commerce: { action: 'products' }, products: [
+                { id: 42, price: '19.99', available: true, image: row.images[0].src, url: row.permalink },
+            ] });
+            expect(result?.products).toHaveLength(1);
+        } finally { client.mockRestore(); }
+    });
+    it.each([
+        ['What products do you sell?', { q: '', page: 1 }],
+        ['List all the products.', { q: '', page: 1 }],
+        ['Show me products under $20.', { q: '', maxPrice: '20', currency: 'USD' }],
+        ['Show me smart plugs', { q: 'smart plugs' }],
+        ['Show me HDMI cables', { q: 'hdmi cables' }],
+        ['Show me SKU ABC-42', { q: 'abc-42', exactSku: true }],
+        ['Show me products in the Electronics category', { q: '', category: 'electronics' }],
+        ['List in stock products sorted by price low to high page 2', { q: '', stock: 'instock', sort: 'priceAsc', page: 2 }],
+        ['آپ کے پاس کون سی مصنوعات ہیں؟', { q: '' }],
+        ['۲۰ ڈالر سے کم مصنوعات دکھائیں', { q: '', maxPrice: '20', currency: 'USD' }],
+        ['Mujhe sab products dikhao', { q: '' }],
+        ['Products 20 USD se kam', { q: '', maxPrice: '20', currency: 'USD' }],
+    ])('normalizes %s into catalog filters', (message, filters) => {
+        expect(shoppingQuery(message, [])).toMatchObject({ action: 'search', filters });
+    });
+    it('keeps company and policy questions out of commerce', () => {
+        for (const message of ['Tell me about ToolzStation', 'What is the return policy for smart plugs?',
+            'Company ke bare mein batao', 'کمپنی کے بارے میں بتائیں', 'What do you do?']) {
+            expect(shoppingQuery(message, [])).toBeUndefined();
+        }
+    });
     it('handles SKU, English, Urdu and Roman Urdu with no model request', () => {
         expect(shoppingQuery('/shop sku SALT-1', [])).toMatchObject({ filters: { q: 'salt-1' } });
         expect(shoppingQuery('Mujhe office ke liye perfume chahiye', [])).toMatchObject({ filters: { q: 'office perfume' } });

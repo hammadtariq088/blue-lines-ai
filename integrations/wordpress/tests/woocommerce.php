@@ -13,7 +13,7 @@ require_once ABSPATH . 'wp-admin/includes/plugin.php';
 if (is_wp_error(activate_plugin('blue-lines-ai-chat/blue-lines-ai-chat.php'))) throw new RuntimeException('Plugin failed activation');
 function check_fixture($condition, $message) { if (!$condition) throw new RuntimeException($message); }
 check_fixture(class_exists('WooCommerce'), 'WooCommerce inactive');
-check_fixture(BlueLinesAI\Chat\Widget_Release::VERSION === '0.8.0', 'Widget release did not match');
+check_fixture(BlueLinesAI\Chat\Widget_Release::VERSION === '0.9.0', 'Widget release did not match');
 $options = get_option('blue_lines_ai_chat');
 check_fixture($options['shopping'] === false, 'Shopping must default to off');
 update_option('woocommerce_coming_soon','no');

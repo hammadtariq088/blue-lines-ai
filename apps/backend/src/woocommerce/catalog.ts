@@ -36,7 +36,7 @@ const variation = z.object({
     price: wooMoney.or(z.literal('')), regular_price: wooMoney.or(z.literal('')), sale_price: wooMoney.or(z.literal('')),
     purchasable: z.boolean(),
 });
-const cardFields = 'id,type,name,permalink,prices,images,is_password_protected,is_in_stock,is_purchasable,description,short_description';
+const cardFields = 'id,type,name,permalink,prices,images,is_password_protected,is_in_stock,is_on_backorder,is_purchasable,description,short_description';
 const catalogFields = 'id,type,status,catalog_visibility,sku,date_modified_gmt,categories,tags,attributes,stock_status,weight,dimensions,upsell_ids,cross_sell_ids';
 const variationFields = 'id,status,sku,attributes,stock_status,price,regular_price,sale_price,purchasable';
 
