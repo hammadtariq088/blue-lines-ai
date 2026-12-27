@@ -109,46 +109,52 @@ export type KnowledgeStore = ReturnType<typeof createKnowledgeStore>;
 
 export function meteredEmbeddings(
     store: Pick<KnowledgeStore, 'rpc'>, provider: EmbedProvider,
-    options: { model: string; budget: number; usdPerMillion: number; maxRetries?: 0 | 1; report?: (error: KnowledgeDiagnostic) => void },
+    options: { model: string; usdPerMillion: number; report?: (error: KnowledgeDiagnostic) => void },
 ) {
-    const attempts = 1 + (options.maxRetries ?? 0);
     function reserve(scope: EmbedScope, amount: number, mode: 'embedding' | 'context', signal: AbortSignal) {
         if (mode === 'context' && scope.thread && scope.turn) {
             return store.rpc('chat_test_reserve_context', {
                 tenant: scope.tenant, site: scope.site, actor: scope.actor, bot: scope.bot, thread: scope.thread,
-                turn: scope.turn, project_limit: options.budget, amount,
+                turn: scope.turn, project_limit: null, amount,
             }, signal).catch(error => { throw diagnose('quota', error, amount); });
         }
         if (scope.job && scope.run && scope.batch !== undefined) {
             return store.rpc('knowledge_reserve_batch', {
                 tenant: scope.tenant, site: scope.site, actor: scope.actor, bot: scope.bot,
-                job: scope.job, run: scope.run, batch: scope.batch, amount, project_limit: options.budget,
+                job: scope.job, run: scope.run, batch: scope.batch, amount, project_limit: null,
             }, signal).catch(error => { throw diagnose('quota', error, amount); });
         }
         return store.rpc('knowledge_reserve', {
             tenant: scope.tenant, site: scope.site, actor: scope.actor, bot: scope.bot, thread: scope.thread ?? null,
-            job: scope.job ?? null, run: scope.run ?? null, project_limit: options.budget, amount, mode,
+            job: scope.job ?? null, run: scope.run ?? null, project_limit: null, amount, mode,
         }, signal).catch(error => { throw diagnose('quota', error, amount); });
     }
     return {
         async embed(scope: EmbedScope, inputs: string[], signal: AbortSignal) {
             const bytes = inputs.reduce((sum, item) => sum + Buffer.byteLength(item), 0);
             if (!inputs.length || inputs.length > 8 || bytes > 48_000) throw new Error('Invalid embedding batch');
-            const hold = await reserve(scope, attempts * (bytes + 32 * inputs.length), 'embedding', signal);
+            const hold = await reserve(scope, bytes + 32 * inputs.length, 'embedding', signal);
             const parsed = z.uuid().safeParse(hold);
             if (!parsed.success) throw new KnowledgeDiagnostic('quota', 'QUOTA_RESPONSE_INVALID');
             const mark = parsed.data;
             let usage: Record<string, unknown> = { model: options.model };
+            const record = (tokens: number) => {
+                usage = { ...usage, inputTokens: tokens, singleAttempt: true,
+                    estimatedUsd: tokens * options.usdPerMillion / 1_000_000 };
+            };
             try {
+                if (signal.aborted) record(0);
                 signal.throwIfAborted();
-                const embedded = await provider(inputs, signal);
-                usage = { ...usage, inputTokens: embedded.tokens, singleAttempt: attempts === 1,
-                    estimatedUsd: embedded.tokens * options.usdPerMillion / 1_000_000 };
+                const embedded = await provider(inputs, signal, record);
+                record(embedded.tokens);
                 return embedded.vectors;
             } finally {
                 // Missing terminal data never refunds a reservation.
-                await store.rpc('knowledge_embed_finish', { mark, usage }).catch(error => {
-                    options.report?.(diagnose('usage-finalize', error));
+                const settle = () => store.rpc('knowledge_embed_finish', { tenant: scope.tenant, bot: scope.bot, mark, usage });
+                await settle().catch(settle).catch(error => {
+                    const diagnostic = diagnose('usage-finalize', error);
+                    options.report?.(diagnostic);
+                    if (usage.singleAttempt === true) throw diagnostic;
                 });
             }
         },

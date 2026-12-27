@@ -9,7 +9,7 @@ const base = {
 };
 const ai = {
     OPENAI_API_KEY: 'sk-fixture-not-a-real-token', OPENAI_CHAT_MODEL: 'chat-fixture',
-    OPENAI_DAILY_TOKEN_BUDGET: '200000', OPENAI_MAX_OUTPUT_TOKENS: '512',
+    OPENAI_MAX_OUTPUT_TOKENS: '512',
     OPENAI_INPUT_USD_PER_MILLION: '1', OPENAI_OUTPUT_USD_PER_MILLION: '2',
     OPENAI_EMBEDDING_MODEL: 'embedding-fixture', OPENAI_EMBEDDING_USD_PER_MILLION: '0.1',
     SUPABASE_PRODUCTION_RPC_KEY: 'fixture-production-rpc-key',
@@ -40,7 +40,7 @@ describe('production feature activation', () => {
         expect(envSchema.safeParse({ ...worker, PRODUCTION_CRAWL_ENABLED: 'true', KNOWLEDGE_CRAWL_CONTACT: 'ops@example.invalid' }).success).toBe(true);
     });
 
-    it('requires context, budget, signing key and exact HTTPS widget origins', () => {
+    it('requires context, signing key and exact HTTPS widget origins', () => {
         const runtime = { ...base, ...ai, PRODUCTION_WIDGET_ENABLED: 'true', PRODUCTION_HYBRID_RAG_ENABLED: 'true',
             PRODUCTION_KNOWLEDGE_ENABLED: 'true', PRODUCTION_WIDGET_SIGNING_KEY: 'a1'.repeat(32) };
         for (const origin of [undefined, 'http://site.example.invalid', 'https://site.example.invalid:444',

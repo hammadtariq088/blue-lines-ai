@@ -43,7 +43,7 @@ export function checkProductionEnv(env: Env, ctx: z.RefinementCtx) {
     const require = (keys: readonly (keyof Env)[]) => {
         for (const key of keys) if (env[key] === undefined) issue(key, 'Required by enabled production features');
     };
-    if (chat || embeddings) require(['OPENAI_API_KEY', 'OPENAI_DAILY_TOKEN_BUDGET', 'SUPABASE_PRODUCTION_RPC_KEY']);
+    if (chat || embeddings) require(['OPENAI_API_KEY', 'SUPABASE_PRODUCTION_RPC_KEY']);
     if (chat) require(['OPENAI_CHAT_MODEL', 'OPENAI_MAX_OUTPUT_TOKENS', 'OPENAI_INPUT_USD_PER_MILLION', 'OPENAI_OUTPUT_USD_PER_MILLION']);
     if (embeddings) require(['OPENAI_EMBEDDING_MODEL', 'OPENAI_EMBEDDING_USD_PER_MILLION']);
     if (features.testChat && !features.builder) issue('PRODUCTION_CHAT_TESTING_ENABLED', 'Requires chatbot management');

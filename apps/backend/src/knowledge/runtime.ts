@@ -20,7 +20,7 @@ export async function prepareKnowledgeWorker(env: Env, store: KnowledgeStore) {
     const report = (error: unknown) => console.error(formatKnowledgeDiagnostic(error, true));
     const retry = { maxRetries: 0 } as const;
     const meter = meteredEmbeddings(store, embeddingProvider(createOpenAIClient(env), model, retry), {
-        ...retry, model, budget: env.OPENAI_DAILY_TOKEN_BUDGET!, usdPerMillion: env.OPENAI_EMBEDDING_USD_PER_MILLION!, report,
+        model, usdPerMillion: env.OPENAI_EMBEDDING_USD_PER_MILLION!, report,
     });
     const options: WorkerOptions = {
         model, size: env.KNOWLEDGE_CHUNK_SIZE ?? 1000, overlap: env.KNOWLEDGE_CHUNK_OVERLAP ?? 120,

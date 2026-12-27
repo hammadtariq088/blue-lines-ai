@@ -61,11 +61,7 @@ begin
         perform public.widget_session(other,tenant,site,bot,origin,true,'history');
         raise exception 'Cross-tenant session matched';
     exception when no_data_found then null; end;
-    begin
-        perform public.widget_begin(one,tenant,site,bot,origin,true,anon_hash,'Hello',512,1);
-        raise exception 'Shared budget was ignored';
-    exception when program_limit_exceeded then null; end;
-    mark := (public.widget_begin(one,tenant,site,bot,origin,true,anon_hash,'Hello',512,100000)->>'turn')::uuid;
+    mark := (public.widget_begin(one,tenant,site,bot,origin,true,anon_hash,'Hello',512,1)->>'turn')::uuid;
     raw := public.widget_search(one,tenant,site,bot,origin,true,vector,'fixture-model',0.8);
     if jsonb_array_length(raw)<>1 or raw->0->>'title'<>'Published reference' then raise exception 'Published RAG selection failed'; end if;
     vector := '[0,1,' || repeat('0,',1533) || '0]';

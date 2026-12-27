@@ -9,6 +9,8 @@ import { z } from 'zod';
 import { DEFAULT_KNOWLEDGE_MIN_SIMILARITY, empty, leadForm, leadSubmission, privateChatMessage, widgetSettings, wooCartIntent, wooConsent, wooInteraction, WIDGET_ASSET_PATH, WIDGET_VERSION } from '@blue-lines/shared';
 import type { Env } from '../env.js';
 import { HttpError } from '../http-error.js';
+import { chatQuotaError } from '../chat/quota.js';
+import { KnowledgeDiagnostic } from '../knowledge/diagnostics.js';
 import { reportQuotaCheckViolation } from '../chat/constraint-diagnostics.js';
 import { reservationSchema } from '../chat/routes.js';
 import type { ChatProvider, EmbedProvider } from '../chat/openai.js';
@@ -24,7 +26,7 @@ import { authorizeCart, shopTurn } from '../woocommerce/shopping.js';
 const root = '/widget/v1';
 type Rpc = (name: string, args?: Record<string, unknown>, signal?: AbortSignal) => Promise<unknown>;
 type Options = {
-    origins: string[]; secret: string; provider?: ChatProvider; projectLimit: number; maxOutput: number;
+    origins: string[]; secret: string; provider?: ChatProvider; maxOutput: number;
     support?: boolean; runtime?: 'production' | 'development';
     model: string; inputRate: number; outputRate: number; assetDir?: string;
     shopping?: { cart: boolean; order: boolean; embed?: (scope: VisitorScope, turn: string, query: string, signal: AbortSignal) => Promise<number[]> };
@@ -202,14 +204,20 @@ export function registerWidget(app: Express, options: Options, rpc: Rpc) {
         res.once('close', () => disconnect.abort());
         const fingerprint = tokens.fingerprint(req.ip ?? 'unknown');
         const raw = support
-            ? await widgetSupport(scope, 'begin', { message, fingerprint, outputLimit: options.maxOutput, projectLimit: options.projectLimit })
-            : await rpc('widget_begin', { ...args, message, fingerprint, output_limit: options.maxOutput, project_limit: options.projectLimit });
+            ? await widgetSupport(scope, 'begin', { message, fingerprint, outputLimit: options.maxOutput })
+            : await rpc('widget_begin', { ...args, message, fingerprint, output_limit: options.maxOutput, project_limit: null });
         const state = z.object({ handling: z.enum(['requested','human']).optional(), limit: z.boolean().optional(),
-            revision: z.number().int().optional() }).parse(raw);
-        if (support && state.limit) throw new HttpError(429, 'Chat limit reached');
+            reason: z.string().optional(), detail: z.string().optional(), revision: z.number().int().optional() }).parse(raw);
+        if (support && state.limit) throw chatQuotaError(state.reason, state.detail);
         if (support && state.handling) { sendState(res, { handling: state.handling }); return; }
         const data = reservationSchema.safeParse(raw);
-        if (!data.success) throw new HttpError(503, 'Published assistant unavailable');
+        if (!data.success) {
+            const known = reservationSchema.pick({ turn: true }).safeParse(raw);
+            if (known.success) await rpc('ai_finish_unpublished', {
+                tenant: scope.tenant, bot: scope.bot, thread: scope.session, turn: known.data.turn, usage: unusedChatUsage(options.model),
+            }).catch(() => {});
+            throw new HttpError(503, 'Published assistant unavailable');
+        }
         const { turn, business, settings, history: prior } = data.data;
         const deadline = AbortSignal.timeout(30_000);
         const handoff = new AbortController();
@@ -292,8 +300,9 @@ export function registerWidget(app: Express, options: Options, rpc: Rpc) {
                 instructions: buildInstructions(business, settings.instructions, settings.contact, settings) + '\n' + (evidence?.instructions ?? ''),
                 input: [...prior, { role: 'user', content: evidence?.input ?? message }],
                 maxOutput: options.maxOutput,
-            }, signal, guard.push);
-            metering = estimateUsage(result.usage, options.model, options.inputRate, options.outputRate);
+            }, signal, guard.push, usage => {
+                metering = estimateUsage(usage, options.model, options.inputRate, options.outputRate);
+            });
             const citations = evidence?.citations ?? [];
             const accepted = await finish('completed', result.answer, { ...metering, citations }, false);
             saved = true;
@@ -303,11 +312,18 @@ export function registerWidget(app: Express, options: Options, rpc: Rpc) {
             }
             await guard.flush();
             await send('done', { citations, limited: result.limited });
-        } catch {
+        } catch (error) {
+            const quota = error instanceof KnowledgeDiagnostic ? error.quotaError : error instanceof HttpError ? error : undefined;
             if (!saved) await finish(disconnect.signal.aborted || handoff.signal.aborted ? 'cancelled' : deadline.aborted ? 'timeout' : 'failed',
-                null, metering).catch(() => {});
+                null, metering).catch(async () => {
+                    if ('singleAttempt' in metering) {
+                        await rpc('ai_finish_unpublished', {
+                            tenant: scope.tenant, bot: scope.bot, thread: scope.session, turn, usage: metering,
+                        }).catch(() => {});
+                    }
+                });
             if (!res.destroyed && res.headersSent) res.write(handoff.signal.aborted
-                ? 'event: done\ndata: {"interrupted":true}\n\n' : 'event: error\ndata: {}\n\n');
+                ? 'event: done\ndata: {"interrupted":true}\n\n' : `event: error\ndata: ${JSON.stringify({ details: quota?.details })}\n\n`);
         } finally { disconnect.abort(); res.end(); }
     });
     app.use(root, (_req, _res, next) => next(new HttpError(404, 'Widget route not found')));
@@ -344,18 +360,17 @@ function createWidget(env: Env, key: string, origins: string[], secret: string, 
         if (error) {
             reportQuotaCheckViolation(name, error);
             if (error.code === '22023') throw new HttpError(400, 'Check the submitted fields and try again');
-            if (error.code === '54000') throw new HttpError(429, 'Chat limit reached');
+            if (error.code === '54000') throw chatQuotaError(error.message, error.details);
             if (error.code === '55P03') throw new HttpError(409, 'A reply is already running');
             if (error.code === 'P0002') throw new HttpError(404, 'Widget or session unavailable');
             throw new HttpError(503, 'Widget is unavailable');
         }
         return data;
     };
-    const projectLimit = env.OPENAI_DAILY_TOKEN_BUDGET ?? 200000;
     return (app: Express) => registerWidget(app, {
         origins, secret, provider, support: runtimeFeatures(env).widgetSupport,
         runtime: env.NODE_ENV === 'production' ? 'production' : 'development',
-        assetDir: resolve(env.WIDGET_ASSET_DIR ?? '../widget/dist'), projectLimit, maxOutput: env.OPENAI_MAX_OUTPUT_TOKENS ?? 512,
+        assetDir: resolve(env.WIDGET_ASSET_DIR ?? '../widget/dist'), maxOutput: env.OPENAI_MAX_OUTPUT_TOKENS ?? 512,
         model: provider ? env.OPENAI_CHAT_MODEL! : 'local-mock', inputRate: env.OPENAI_INPUT_USD_PER_MILLION ?? 0,
         outputRate: env.OPENAI_OUTPUT_USD_PER_MILLION ?? 0,
         shopping: env.PRODUCTION_WOOCOMMERCE_SHOPPING_ENABLED === 'true' ? {
@@ -363,9 +378,9 @@ function createWidget(env: Env, key: string, origins: string[], secret: string, 
             order: env.PRODUCTION_WOOCOMMERCE_ORDER_TRACKING_ENABLED === 'true',
             embed: embed && env.WOOCOMMERCE_EMBEDDINGS_ENABLED === 'true' ? async (scope, turn, query, signal) => {
                 const meter = meteredEmbeddings({ rpc: (name, p, requestSignal) => name === 'knowledge_reserve'
-                    ? rpc('widget_reserve', { ...scopeArgs(scope), turn, amount: p?.amount, project_limit: projectLimit, mode: 'embedding' }, requestSignal)
+                    ? rpc('widget_reserve', { ...scopeArgs(scope), turn, amount: p?.amount, project_limit: null, mode: 'embedding' }, requestSignal)
                     : rpc('knowledge_embed_finish', p, requestSignal) }, embed, {
-                    model: env.OPENAI_EMBEDDING_MODEL!, budget: projectLimit, usdPerMillion: env.OPENAI_EMBEDDING_USD_PER_MILLION!,
+                    model: env.OPENAI_EMBEDDING_MODEL!, usdPerMillion: env.OPENAI_EMBEDDING_USD_PER_MILLION!,
                 });
                 const [vector] = await meter.embed({ tenant: scope.tenant, site: scope.site, bot: scope.bot,
                     actor: scope.session, thread: scope.session, turn }, [query], signal);
@@ -379,14 +394,14 @@ function createWidget(env: Env, key: string, origins: string[], secret: string, 
                 if (name === 'knowledge_hybrid_search') return rpc('widget_hybrid_search',
                     { ...args, query_vector: p.query_vector, query_text: p.query_text, embedding_model: p.embedding_model, threshold: p.threshold }, signal);
                 if (name === 'knowledge_reserve') return rpc('widget_reserve',
-                    { ...args, turn, amount: p.amount, project_limit: p.project_limit, mode: p.mode }, signal);
+                    { ...args, turn, amount: p.amount, project_limit: null, mode: p.mode }, signal);
                 if (name === 'chat_test_reserve_context') return rpc('widget_reserve',
-                    { ...args, turn, amount: p.amount, project_limit: p.project_limit, mode: 'context' }, signal);
+                    { ...args, turn, amount: p.amount, project_limit: null, mode: 'context' }, signal);
                 if (name === 'knowledge_embed_finish') return rpc(name, p, signal);
                 throw new Error('Unexpected widget retrieval operation');
             };
             const store = { rpc: scoped };
-            const meter = meteredEmbeddings(store, embed, { model, budget: projectLimit, usdPerMillion: env.OPENAI_EMBEDDING_USD_PER_MILLION! });
+            const meter = meteredEmbeddings(store, embed, { model, usdPerMillion: env.OPENAI_EMBEDDING_USD_PER_MILLION! });
             return createRetrieval(store, meter, model, env.KNOWLEDGE_MIN_SIMILARITY ?? DEFAULT_KNOWLEDGE_MIN_SIMILARITY, 'widget');
         } : undefined,
     }, rpc);

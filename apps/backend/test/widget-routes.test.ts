@@ -39,7 +39,7 @@ function fixture(nodeEnv: 'production' | 'test' = 'test', productionEnabled = fa
         return null;
     });
     const app = createApp({ ...environment, NODE_ENV: nodeEnv, PRODUCTION_WIDGET_ENABLED: productionEnabled ? 'true' : undefined }, async () => { throw new HttpError(401, 'Invalid or expired token'); }, undefined, instance => registerWidget(instance, {
-        origins: [origin], secret, provider, projectLimit: 100000, maxOutput: 512, model: 'local-mock', inputRate: 0, outputRate: 0,
+        origins: [origin], secret, provider, maxOutput: 512, model: 'local-mock', inputRate: 0, outputRate: 0,
     }, rpc));
     return { app, rpc };
 }
@@ -188,7 +188,7 @@ describe('production support widget', () => {
         });
         const app = createApp({ ...environment, NODE_ENV: 'production', PRODUCTION_WIDGET_ENABLED: 'true' }, undefined, undefined,
             instance => registerWidget(instance, { origins: [origin], secret, provider, support: true, runtime: 'production',
-                projectLimit: 100000, maxOutput: 512, model: 'fixture', inputRate: 0, outputRate: 0 }, rpc));
+                maxOutput: 512, model: 'fixture', inputRate: 0, outputRate: 0 }, rpc));
         return { app, provider, rpc };
     }
 

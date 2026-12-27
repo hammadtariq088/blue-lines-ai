@@ -21,9 +21,9 @@ export function productEmbedder(env: Env, db: SupabaseClient) {
         const pending = products.filter(row => plan.ids.includes(row.id));
         const meter = meteredEmbeddings({
             rpc: (name, params) => name === 'knowledge_reserve'
-                ? operate('reserve', { amount: params?.amount, projectLimit: params?.project_limit })
+                ? operate('reserve', { amount: params?.amount })
                 : wooRpc(db, 'knowledge_embed_finish', params ?? {}),
-        }, embed, { model, budget: env.OPENAI_DAILY_TOKEN_BUDGET!, usdPerMillion: env.OPENAI_EMBEDDING_USD_PER_MILLION! });
+        }, embed, { model, usdPerMillion: env.OPENAI_EMBEDDING_USD_PER_MILLION! });
         for (let i = 0; i < pending.length; i += 5) {
             const batch = pending.slice(i, i + 5);
             const vectors = await meter.embed({ tenant: scope.tenant, site: scope.site, bot: plan.bot, actor: scope.run },

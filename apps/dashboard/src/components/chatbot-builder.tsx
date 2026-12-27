@@ -224,8 +224,18 @@ function BuilderEditor({ detail, host, organization, website, base, liveBase, li
                 <p className="mt-1 text-muted-foreground">Widget installation has not been verified. Publishing saves a configuration snapshot.</p></div>
             <Text label="Allowed website domains (one per line)" max={3050} value={widget.domains.join('\n')} onChange={v => updateWidget('domains', v.split('\n'))} multiline/>
             <div className="grid gap-3 sm:grid-cols-2">
-                <NumberField label="Daily reserved tokens" value={ai.dailyTokens} min={1000} max={1000000} onChange={v => updateAI('dailyTokens', v)}/>
+                <NumberField label="Daily chat and retrieval tokens" value={ai.dailyTokens} min={1000} max={1000000} onChange={v => updateAI('dailyTokens', v)}/>
                 <NumberField label="Requests per minute" value={ai.requestsPerMinute} min={1} max={10} onChange={v => updateAI('requestsPerMinute', v)}/>
+                {([
+                    ['knowledgeDailyTokens', 'Daily knowledge indexing tokens'],
+                    ['catalogDailyTokens', 'Daily catalog embedding tokens'],
+                    ['monthlyUsd', 'Monthly AI spending limit (USD)'],
+                ] as const).map(([key, label]) => <label key={key} className="block text-sm font-medium">{label}
+                    <Input className="mt-2" type="number" min={key === 'monthlyUsd' ? 0.01 : 1000}
+                        max={key === 'monthlyUsd' ? 1000000 : 10000000} step={key === 'monthlyUsd' ? 0.01 : 1}
+                        placeholder="Use operator default" value={ai[key] ?? ''}
+                        onChange={e => updateAI(key, e.target.value === '' ? undefined : Number(e.target.value))}/>
+                </label>)}
             </div>
             <div className="flex flex-wrap gap-2">
                 <Button disabled={busy || dirty} onClick={() => change('publish')}>{summary?.status === 'paused' ? 'Publish and enable' : 'Publish saved draft'}</Button>

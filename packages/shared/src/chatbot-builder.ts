@@ -33,6 +33,9 @@ export const widgetSettings = z.object({
 export const privateChatSettings = z.object({
     personality, instructions: text(3000),
     dailyTokens: z.number().int().min(1000).max(1_000_000),
+    knowledgeDailyTokens: z.number().int().min(1000).max(10_000_000).optional(),
+    catalogDailyTokens: z.number().int().min(1000).max(10_000_000).optional(),
+    monthlyUsd: z.number().min(0.01).max(1_000_000).multipleOf(0.01).optional(),
     requestsPerMinute: z.number().int().min(1).max(10),
     knowledgeSourceIds: z.array(z.uuid()).max(50),
 }).strict();

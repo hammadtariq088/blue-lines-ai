@@ -75,32 +75,20 @@ begin
         raise exception 'Expected reservation denial for a different lease';
     exception when lock_not_available then null; end;
     begin
-        perform public.knowledge_reserve(tenant,site,actor,bot,null,job,run,100,1,'embedding');
-        raise exception 'Expected project embedding budget denial';
-    exception when program_limit_exceeded then
-        if sqlerrm <> 'knowledge_project_budget_exhausted' then raise; end if;
-    end;
-    begin
         perform public.knowledge_reserve(tenant,site,actor,bot,null,job,run,100001,1000000,'embedding');
         raise exception 'Expected chatbot embedding budget denial';
     exception when program_limit_exceeded then
-        if sqlerrm <> 'knowledge_chatbot_budget_exhausted' then raise; end if;
-    end;
-    begin
-        perform public.knowledge_reserve(tenant,site,actor,bot,null,job,run,100001,100000,'embedding');
-        raise exception 'Expected denial by both daily budgets';
-    exception when program_limit_exceeded then
-        if sqlerrm <> 'knowledge_both_budgets_exhausted' then raise; end if;
+        if sqlerrm <> 'ai_knowledge_daily_tokens' then raise; end if;
     end;
     mark := public.knowledge_reserve(tenant => tenant,site => site,actor => actor,bot => bot,thread => null,
-        job => job,run => run,amount => 100,project_limit => 100000,mode => 'embedding');
+        job => job,run => run,amount => 100,project_limit => 1,mode => 'embedding');
     if mark is null then raise exception 'Expected a reservation for the authorized actor with the active lease'; end if;
     perform public.knowledge_embed_finish(mark,'{"model":"fixture-model","inputTokens":12}');
     begin
-        perform public.knowledge_reserve(tenant,site,actor,bot,null,job,run,1,100,'embedding');
-        raise exception 'Expected the finalized hold to still count against the project budget';
+        perform public.knowledge_reserve(tenant,site,actor,bot,null,job,run,99901,1,'embedding');
+        raise exception 'Expected the finalized hold to still count against the knowledge budget';
     exception when program_limit_exceeded then
-        if sqlerrm <> 'knowledge_project_budget_exhausted' then raise; end if;
+        if sqlerrm <> 'ai_knowledge_daily_tokens' then raise; end if;
     end;
     for batch in 1..11 loop
         perform public.knowledge_reserve(tenant,site,actor,bot,null,job,run,1,100000,'embedding');

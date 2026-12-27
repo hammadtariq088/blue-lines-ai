@@ -31,7 +31,7 @@ declare
       "placeholder":"Type here","icon":"message","position":"right","width":360,"height":520,"radius":20,"theme":"light","language":"en",
       "supportMessage":"Contact us","whatsapp":"","email":"","leads":{"enabled":false,"name":true,"email":true,"consent":""},
       "privacyUrl":"","showBranding":true,"domains":["builder-a.example"]}';
-    a jsonb := '{"personality":"friendly","instructions":"Fixture private instructions","dailyTokens":20000,"requestsPerMinute":2,"knowledgeSourceIds":[]}';
+    a jsonb := '{"personality":"friendly","instructions":"Fixture private instructions","dailyTokens":20000,"knowledgeDailyTokens":30000,"catalogDailyTokens":40000,"monthlyUsd":12.50,"requestsPerMinute":2,"knowledgeSourceIds":[]}';
     bot uuid; duplicate uuid; detail jsonb;
 begin
     bot := (public.chatbot_builder(tenant,site,'save',null,jsonb_build_object('revision',0,'draft',jsonb_build_object('widget',w,'ai',a)))->>'id')::uuid;

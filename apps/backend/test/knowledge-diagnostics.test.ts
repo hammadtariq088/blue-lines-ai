@@ -22,7 +22,7 @@ const task = {
     websiteUrl: 'https://fixture.example.invalid', signatures: [],
 };
 const options = { size: 800, overlap: 100, model: 'fixture-model', maxPages: 1 };
-const quota = { model: options.model, budget: 10000, usdPerMillion: 1, maxRetries: 0 } as const;
+const quota = { model: options.model, usdPerMillion: 1 } as const;
 const rpcError = (code: string, message = sentinel) => new KnowledgeRpcFailure(503, 'Knowledge data unavailable', { code, message });
 const signal = () => new AbortController().signal;
 afterEach(() => { vi.unstubAllGlobals(); vi.useRealTimers(); });
@@ -91,9 +91,9 @@ describe('safe development ingestion diagnostics', () => {
     it.each([
         ['42702', sentinel, 400, 'RPC_SCHEMA', false, ''],
         ['54000', 'knowledge_budget_exhausted', 500, 'QUOTA_DENIED', false, ' requested_tokens=44'],
-        ['54000', 'knowledge_chatbot_budget_exhausted', 500, 'QUOTA_CHATBOT_BUDGET', false, ' requested_tokens=44'],
-        ['54000', 'knowledge_project_budget_exhausted', 500, 'QUOTA_PROJECT_BUDGET', false, ' requested_tokens=44'],
-        ['54000', 'knowledge_both_budgets_exhausted', 500, 'QUOTA_BOTH_BUDGETS', false, ' requested_tokens=44'],
+        ['54000', 'ai_knowledge_daily_tokens', 500, 'QUOTA_CHATBOT_BUDGET', false, ' requested_tokens=44'],
+        ['54000', 'ai_chatbot_monthly_usd', 500, 'QUOTA_DENIED', false, ' requested_tokens=44'],
+        ['54000', 'ai_emergency_monthly_usd', 500, 'QUOTA_DENIED', false, ' requested_tokens=44'],
         ['54000', 'knowledge_embedding_rate_exhausted', 500, 'QUOTA_EMBEDDING_RATE', true, ' requested_tokens=44'],
     ] as const)('reports reservation failure %s / %s without requesting embeddings', async (code, message, status, diagnostic, retryable, amount) => {
         const fetch = vi.fn<typeof globalThis.fetch>()
@@ -126,7 +126,7 @@ describe('safe development ingestion diagnostics', () => {
             } },
             { path: '/rest/v1/rpc/knowledge_reserve_batch', body: {
                 tenant: task.tenant, site: task.site, actor: task.actor, bot: task.bot,
-                job: id, run, amount: 44, project_limit: quota.budget, batch: 0,
+                job: id, run, amount: 44, project_limit: null, batch: 0,
             } },
             { path: '/rest/v1/rpc/knowledge_work', body: {
                 job: id, run, operation: 'fail', payload: { retryable, message: expect.any(String) },
@@ -175,7 +175,7 @@ describe('safe development ingestion diagnostics', () => {
         await expect(processKnowledgeJob(id, { rpc, download: vi.fn() }, { embed: vi.fn().mockResolvedValue([[1]]) },
             { ...options, report }, signal())).rejects.toMatchObject({ stage: 'persist', code: 'INDEX_PERSISTENCE', upstream: '23514' });
         expect(report).toHaveBeenCalledWith(expect.objectContaining({ stage: 'job-failure-record', code: 'JOB_STATUS_WRITE_FAILED' }));
-        const usageRpc = vi.fn().mockResolvedValueOnce(id).mockRejectedValueOnce(rpcError('42501'));
+        const usageRpc = vi.fn().mockResolvedValueOnce(id).mockRejectedValue(rpcError('42501'));
         const primary = new KnowledgeDiagnostic('embed', 'EMBEDDING_DIMENSIONS');
         const meter = meteredEmbeddings({ rpc: usageRpc }, vi.fn().mockRejectedValue(primary), { ...quota, report });
         await expect(meter.embed(task, ['Fixture'], signal())).rejects.toBe(primary);

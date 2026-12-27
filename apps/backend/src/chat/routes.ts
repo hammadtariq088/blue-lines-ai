@@ -36,7 +36,7 @@ export const reservationSchema = z.object({
 
 type Scope = { tenant: string; site: string; actor: string };
 type Caller = { db: SupabaseClient; userId: string; role?: string };
-type ChatOptions = { production?: boolean; timeoutMs?: number; maxOutput: number; projectLimit: number; model: string; inputRate: number; outputRate: number;
+type ChatOptions = { production?: boolean; timeoutMs?: number; maxOutput: number; model: string; inputRate: number; outputRate: number;
     knowledge?: { model: string; threshold: number } };
 type Rpc = (name: string, args: Record<string, unknown>) => Promise<unknown>;
 
@@ -98,7 +98,7 @@ export function registerInternalChat(app: Express, provider: ChatProvider, optio
     });
     app.get(bots + '/:botId/usage', async (req, res) => {
         const s = await botScope(res, req.params.botId);
-        const summary = aiQuotaSnapshot.safeParse(await rpc('chat_test_usage', { ...s, project_limit: options.projectLimit }));
+        const summary = aiQuotaSnapshot.safeParse(await rpc('chat_test_usage', { ...s, project_limit: null }));
         if (!summary.success) throw new HttpError(503, 'AI usage is temporarily unavailable');
         res.json({ data: summary.data });
     });
@@ -158,7 +158,7 @@ export function registerInternalChat(app: Express, provider: ChatProvider, optio
         const disconnect = new AbortController();
         res.once('close', () => disconnect.abort());
         const raw = await rpc('chat_test_begin', {
-            ...s, message, output_limit: options.maxOutput, project_limit: options.projectLimit, attempts: 1,
+            ...s, message, output_limit: options.maxOutput, project_limit: null, attempts: 1,
         });
         const reservation = reservationSchema.safeParse(raw);
         if (!reservation.success) {
@@ -209,8 +209,9 @@ export function registerInternalChat(app: Express, provider: ChatProvider, optio
                 instructions: buildInstructions(business, settings.instructions, settings.contact, settings) + (evidence ? "\n" + evidence.instructions : ""),
                 input: [...history, { role: 'user', content: evidence?.input ?? message }],
                 maxOutput: options.maxOutput,
-            }, signal, output.push);
-            metering = estimateUsage(result.usage, options.model, options.inputRate, options.outputRate);
+            }, signal, output.push, usage => {
+                metering = estimateUsage(usage, options.model, options.inputRate, options.outputRate);
+            });
             await finish('completed', result.answer, { ...metering, ...(evidence ? { citations: evidence.citations } : {}) });
             saved = true;
             await output.flush();
@@ -219,7 +220,11 @@ export function registerInternalChat(app: Express, provider: ChatProvider, optio
             const failure = disconnect.signal.aborted ? 'cancelled' : deadline.aborted ? 'timeout' : 'failed';
             if (!saved) {
                 // Reservations remain charged if finalization fails. Never retry a generated reply.
-                await finish(failure, null, metering).catch(() => {});
+                await finish(failure, null, metering).catch(async () => {
+                    if ('singleAttempt' in metering) {
+                        await rpc('ai_finish_unpublished', { tenant: s.tenant, bot: s.bot, thread: s.thread, turn, usage: metering }).catch(() => {});
+                    }
+                });
             }
             if (!res.destroyed && res.headersSent) {
                 const quota = error instanceof KnowledgeDiagnostic ? error.quotaError : undefined;
@@ -238,7 +243,7 @@ export function registerInternalChat(app: Express, provider: ChatProvider, optio
 export function createInternalChat(env: Env, provider: ChatProvider, retrieve?: Retrieve) {
     const features = runtimeFeatures(env);
     if (!features.testChat || !features.rpcKey || !env.OPENAI_CHAT_MODEL || !env.OPENAI_MAX_OUTPUT_TOKENS
-        || !env.OPENAI_DAILY_TOKEN_BUDGET || !env.OPENAI_INPUT_USD_PER_MILLION || !env.OPENAI_OUTPUT_USD_PER_MILLION) {
+        || !env.OPENAI_INPUT_USD_PER_MILLION || !env.OPENAI_OUTPUT_USD_PER_MILLION) {
         throw new Error('Private chat is not enabled with an approved budget');
     }
     const db = createClient(env.SUPABASE_URL, features.rpcKey, {
@@ -247,7 +252,7 @@ export function createInternalChat(env: Env, provider: ChatProvider, retrieve?: 
     });
     return (app: Express) => registerInternalChat(app, provider, {
         production: env.NODE_ENV === 'production', maxOutput: env.OPENAI_MAX_OUTPUT_TOKENS!, model: env.OPENAI_CHAT_MODEL!,
-        projectLimit: env.OPENAI_DAILY_TOKEN_BUDGET!, inputRate: env.OPENAI_INPUT_USD_PER_MILLION!, outputRate: env.OPENAI_OUTPUT_USD_PER_MILLION!,
+        inputRate: env.OPENAI_INPUT_USD_PER_MILLION!, outputRate: env.OPENAI_OUTPUT_USD_PER_MILLION!,
         knowledge: features.knowledge && env.OPENAI_EMBEDDING_MODEL ? {
             model: env.OPENAI_EMBEDDING_MODEL, threshold: env.KNOWLEDGE_MIN_SIMILARITY ?? DEFAULT_KNOWLEDGE_MIN_SIMILARITY,
         } : undefined,

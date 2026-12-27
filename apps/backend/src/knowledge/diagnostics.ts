@@ -21,10 +21,8 @@ const messages = {
     RPC_SCHEMA: 'Verify the knowledge migrations and RPC signatures on the designated Supabase project.',
     RPC_INPUT: 'Verify the source and chatbot configuration against the deployed knowledge migration.',
     RPC_UNAVAILABLE: 'Check Supabase connectivity and service health, then refresh the job status before rerunning.',
-    QUOTA_DENIED: 'Check chatbot and project budgets and the embedding rate limit. Wait for the applicable window before queueing again.',
+    QUOTA_DENIED: 'Check chatbot and spending limits and the embedding rate limit. Wait for the applicable window before queueing again.',
     QUOTA_CHATBOT_BUDGET: 'This request exceeds the chatbot’s remaining daily token budget. Check its reservations and the UTC reset.',
-    QUOTA_PROJECT_BUDGET: 'This request exceeds the project’s remaining daily token budget. Check shared reservations and the UTC reset.',
-    QUOTA_BOTH_BUDGETS: 'This request exceeds both remaining daily token budgets. Check chatbot and project reservations and the UTC reset.',
     QUOTA_EMBEDDING_RATE: 'This chatbot has reached 12 embedding reservations in the last minute. Check the rate window before queueing again.',
     QUOTA_RESPONSE_INVALID: 'Verify the reservation RPC and migration before running any more embedding requests.',
     DNS_FAILED: 'Check DNS resolution from the worker host.',
@@ -76,9 +74,13 @@ const networkCodes = new Set(['ENOTFOUND','EAI_AGAIN','ENODATA','ECONNREFUSED','
 const openaiCodes = new Set(['invalid_api_key','model_not_found','insufficient_quota','rate_limit_exceeded',
     'billing_hard_limit_reached','context_length_exceeded','unsupported_value']);
 const quotaCodes = new Map<unknown, Code>([
+    ['ai_chat_daily_tokens', 'QUOTA_CHATBOT_BUDGET'],
+    ['ai_knowledge_daily_tokens', 'QUOTA_CHATBOT_BUDGET'],
+    ['ai_catalog_daily_tokens', 'QUOTA_CHATBOT_BUDGET'],
+    ['ai_chatbot_monthly_usd', 'QUOTA_DENIED'],
+    ['ai_emergency_monthly_usd', 'QUOTA_DENIED'],
+    ['ai_policy_missing', 'QUOTA_DENIED'],
     ['knowledge_chatbot_budget_exhausted', 'QUOTA_CHATBOT_BUDGET'],
-    ['knowledge_project_budget_exhausted', 'QUOTA_PROJECT_BUDGET'],
-    ['knowledge_both_budgets_exhausted', 'QUOTA_BOTH_BUDGETS'],
     ['knowledge_embedding_rate_exhausted', 'QUOTA_EMBEDDING_RATE'],
 ]);
 
@@ -86,7 +88,8 @@ export class KnowledgeDiagnostic extends Error {
     constructor(readonly stage: Stage, readonly code: Code, readonly upstream?: string,
         readonly status?: number, readonly fields: readonly string[] = [], readonly requestedTokens?: number,
         readonly quotaError?: HttpError) {
-        super(messages[code]);
+        const retry = quotaError?.details?.retryAt;
+        super(quotaError ? [quotaError.details?.code, quotaError.message, retry && 'Retry after ' + retry].filter(Boolean).join(' ') : messages[code]);
     }
 }
 
@@ -121,7 +124,7 @@ export class KnowledgeRpcFailure extends HttpError {
             const message = property(error, 'message');
             const details = property(error, 'details');
             this.quotaCode = quotaCodes.get(message) ?? 'QUOTA_DENIED';
-            if (this.quotaCode !== 'QUOTA_DENIED') {
+            if (quotaCodes.has(message)) {
                 this.quotaError = chatQuotaError(typeof message === 'string' ? message : undefined,
                     typeof details === 'string' ? details : undefined);
             }
@@ -131,6 +134,10 @@ export class KnowledgeRpcFailure extends HttpError {
 }
 
 export function diagnose(stage: Stage, error: unknown, requestedTokens?: number): KnowledgeDiagnostic {
+    if (stage === 'quota' && error instanceof HttpError && typeof error.details?.code === 'string') {
+        const code = quotaCodes.get(error.details.code) ?? 'QUOTA_DENIED';
+        return new KnowledgeDiagnostic(stage, code, '54000', error.status, [], requestedTokens, error);
+    }
     if (error instanceof KnowledgeDiagnostic) return error;
     if (error instanceof KnowledgeRpcFailure) {
         const upstream = error.upstream;
@@ -227,7 +234,7 @@ export function readKnowledgeCommandEnv(values: NodeJS.ProcessEnv, cleanup: bool
             throw new KnowledgeDiagnostic('environment', 'ENV_INVALID', undefined, undefined, ['PRODUCTION_INGESTION_ENABLED']);
         }
         if (!cleanup) {
-            const fields = ['OPENAI_API_KEY', 'OPENAI_EMBEDDING_MODEL', 'OPENAI_DAILY_TOKEN_BUDGET',
+            const fields = ['OPENAI_API_KEY', 'OPENAI_EMBEDDING_MODEL',
                 'OPENAI_EMBEDDING_USD_PER_MILLION'] as const;
             const missing = fields.filter(key => env[key] === undefined);
             if (missing.length) throw new KnowledgeDiagnostic('environment', 'ENV_INVALID', undefined, undefined, missing);

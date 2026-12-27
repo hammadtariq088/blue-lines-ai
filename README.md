@@ -44,7 +44,7 @@ supabase start
 supabase status
 ```
 
-For hosted development, apply the migrations in filename order to your development project. Configure email confirmation and allow `http://localhost:3000/auth/callback` in Supabase Auth. [Database migrations](supabase/migrations) · [Deployment and authentication setup](docs/vercel-render-deployment.md)
+For hosted development, apply the migrations in filename order to your development project. Configure email confirmation and allow `http://localhost:3000/auth/callback` in Supabase Auth. [Database migrations](supabase/migrations) · [AI quota setup](docs/ai-quota.md) · [Deployment and authentication setup](docs/vercel-render-deployment.md)
 
 | Environment file | Values to set |
 | --- | --- |

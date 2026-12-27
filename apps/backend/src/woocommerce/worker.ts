@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { z } from 'zod';
 import { wooCredentials, wooCurrency, wooOrigin } from '@blue-lines/shared';
+import { KnowledgeDiagnostic } from '../knowledge/diagnostics.js';
 import { readEnv } from '../env.js';
 import { decryptCredential } from '../security.js';
 import { catalogPage } from './catalog.js';
@@ -33,8 +34,10 @@ while (!shutdown.signal.aborted) {
                     env.WOOCOMMERCE_ENCRYPTION_KEY!, credentialScope(item.tenant, item.site, item.id, 'api'))));
                 const signal = AbortSignal.any([shutdown.signal, AbortSignal.timeout(50_000)]);
                 const page = await catalogPage(wooClient(item.origin, credentials), item, signal);
-                await embedProducts?.({ tenant: item.tenant, site: item.site, store: item.id, run }, page, signal).catch(() => {
-                    // Lexical catalog remains usable when optional embeddings or quota are unavailable.
+                await embedProducts?.({ tenant: item.tenant, site: item.site, store: item.id, run }, page, signal).catch(error => {
+                    const quota = error instanceof KnowledgeDiagnostic ? error.quotaError : undefined;
+                    if (quota) console.warn('Catalog embeddings skipped', quota.details);
+                    // Lexical catalog remains usable when optional embeddings are unavailable.
                 });
                 await write('page', page);
             } catch (error) {

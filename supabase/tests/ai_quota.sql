@@ -63,7 +63,7 @@ declare
     summary jsonb; reservation jsonb; retrieval jsonb; rejection text; expected_hold integer; held bigint; unknown_hold bigint;
 begin
     bot := (public.chat_test_manage(tenant,site,actor,'create_bot',null,null,
-        '{"name":"Quota test","dailyTokens":100000,"requestsPerMinute":10,"instructions":"","contact":""}')->>'id')::uuid;
+        '{"name":"Quota test","dailyTokens":6000,"requestsPerMinute":10,"instructions":"","contact":""}')->>'id')::uuid;
     thread := (public.chat_test_manage(tenant,site,actor,'create_thread',bot,null,'{}')->>'id')::uuid;
     rival_thread := (public.chat_test_manage(tenant,site,actor,'create_thread',bot,null,'{}')->>'id')::uuid;
     perform set_config('quota.test_bot',bot::text,true);
@@ -115,15 +115,16 @@ begin
         raise exception 'Expected model mismatch to prevent embedding preflight';
     end if;
     summary := public.chat_test_usage(tenant,site,actor,bot,100000);
-    if (summary#>>'{chatbot,accounted}')::bigint is distinct from 120::bigint
-       or (summary#>>'{chatbot,actual}')::bigint is distinct from 120::bigint
-       or (summary#>>'{chatbot,estimatedUsd}')::numeric is distinct from 0.012
-       or summary->'project' is distinct from 'null'::jsonb then
+    if (summary#>>'{knowledge,accounted}')::bigint is distinct from 120::bigint
+       or (summary#>>'{knowledge,actual}')::bigint is distinct from 120::bigint
+       or (summary#>>'{knowledge,estimatedUsd}')::numeric is distinct from 0.012
+       or summary ? 'project' or (summary#>>'{chatbot,accounted}')::bigint<>0 then
         raise exception 'PDF usage must replace its estimate without exposing other tenants';
     end if;
     summary := public.chat_test_usage(tenant,site,platform,bot,100000);
-    if (summary#>>'{project,accounted}')::bigint < 129
-       or (summary#>>'{project,pending}')::bigint < 9 then raise exception 'Expected pending carryover'; end if;
+    if summary ? 'project' or (summary#>>'{chatbot,pending}')::bigint<>0 then
+        raise exception 'Expected tenant scoped balances';
+    end if;
 
     reservation := public.chat_test_begin(tenant,site,actor,bot,thread,'hello',1024,100000,1);
     turn := (reservation->>'turn')::uuid;
@@ -134,27 +135,31 @@ begin
         raise exception 'A new chat hold must reserve exactly one attempt without any actual usage';
     end if;
     mark := public.knowledge_reserve(tenant,site,actor,bot,thread,null,null,37,100000,'embedding');
-    perform public.knowledge_embed_finish(mark,'{"inputTokens":1,"singleAttempt":true}');
+    begin
+        perform public.knowledge_embed_finish(gen_random_uuid(),bot,mark,'{"inputTokens":1,"singleAttempt":true}');
+        raise exception 'Unexpected cross-tenant embedding settlement';
+    exception when no_data_found then null; end;
+    perform public.knowledge_embed_finish(tenant,bot,mark,'{"inputTokens":1,"singleAttempt":true}');
     perform public.chat_test_reserve_context(tenant,site,actor,bot,thread,turn,400,100000);
     summary := public.chat_test_usage(tenant,site,actor,bot,100000);
     held := (summary#>>'{chatbot,pending}')::bigint;
     if held is distinct from (expected_hold+400)::bigint
-       or (summary#>>'{chatbot,accounted}')::bigint is distinct from held+121 then
+       or (summary#>>'{chatbot,accounted}')::bigint is distinct from held+1 then
         raise exception 'Active chat and context holds must count in full';
     end if;
     begin
-        perform public.chat_test_begin(tenant,site,actor,bot,rival_thread,'hello',1024,held::integer,1);
+        perform public.chat_test_begin(tenant,site,actor,bot,rival_thread,'hello',1024,1,1);
         raise exception 'Expected the first active hold to block the competing conversation';
     exception when program_limit_exceeded then
         get stacked diagnostics rejection = pg_exception_detail;
-        if sqlerrm <> 'chat_test_project_budget_exhausted'
-           or rejection::jsonb->'project' is distinct from 'null'::jsonb
+        if sqlerrm <> 'ai_chat_daily_tokens'
+           or rejection::jsonb ? 'project' or rejection::jsonb->>'retryAt' is null
            or (rejection::jsonb->>'requestedTokens')::integer <= 3079 then raise; end if;
     end;
     perform public.chat_test_finish(tenant,site,actor,bot,thread,turn,'completed','Hello',
         '{"inputTokens":35,"outputTokens":5,"estimatedUsd":0.002,"singleAttempt":true}');
     summary := public.chat_test_usage(tenant,site,actor,bot,100000);
-    if (summary#>>'{chatbot,accounted}')::bigint is distinct from 161::bigint
+    if (summary#>>'{chatbot,accounted}')::bigint is distinct from 41::bigint
        or (summary#>>'{chatbot,pending}')::bigint is distinct from 0::bigint then
         raise exception 'Chat provider usage must settle the entire context without a second charge';
     end if;
@@ -167,8 +172,8 @@ begin
     perform public.chat_test_finish(tenant,site,actor,bot,thread,turn,'completed','Hello! How can I help you?',
         '{"inputTokens":0,"outputTokens":0,"estimatedUsd":0,"singleAttempt":true}');
     summary := public.chat_test_usage(tenant,site,actor,bot,100000);
-    if (summary#>>'{chatbot,actual}')::bigint is distinct from 161::bigint
-       or (summary#>>'{chatbot,accounted}')::bigint is distinct from 161::bigint
+    if (summary#>>'{chatbot,actual}')::bigint is distinct from 41::bigint
+       or (summary#>>'{chatbot,accounted}')::bigint is distinct from 41::bigint
        or (summary#>>'{chatbot,pending}')::bigint is distinct from 0::bigint
        or not exists(select 1 from public.messages m where m.organization_id=tenant and m.conversation_id=thread
            and m.role='assistant' and m.content='Hello! How can I help you?' and m.citations='[]'::jsonb) then
@@ -181,9 +186,12 @@ begin
     perform public.chat_test_finish(tenant,site,actor,bot,rival_thread,unknown_turn,'timeout',null,'{"singleAttempt":true}');
     summary := public.chat_test_usage(tenant,site,actor,bot,100000);
     if unknown_hold is null or unknown_hold <= 300
-       or (summary#>>'{chatbot,finalized}')::bigint is distinct from 161+unknown_hold
-       or (summary#>>'{chatbot,actual}')::bigint is distinct from 161::bigint then
+       or (summary#>>'{chatbot,finalized}')::bigint is distinct from 41+unknown_hold
+       or (summary#>>'{chatbot,actual}')::bigint is distinct from 41::bigint then
         raise exception 'Unknown chat and context usage must retain their estimate';
+    end if;
+    if (summary#>>'{chatbot,unknown}')::bigint<>unknown_hold or (summary->>'accountedUsd')::numeric<=0.012 then
+        raise exception 'Unknown exposure missing from monthly spending';
     end if;
     begin
         perform public.chat_test_usage(tenant,site,'b7111111-1111-4111-8111-111111111111',bot,100000);
@@ -192,6 +200,39 @@ begin
 end;
 $$;
 
+reset role;
+do $$
+declare
+    tenant uuid := 'a7222222-2222-4222-8222-222222222222';
+    bot uuid := current_setting('quota.test_bot')::uuid;
+    mark uuid; before_stale numeric;
+begin
+    select id into mark from private.chat_test_turns where organization_id=tenant and chatbot_id=bot and status='timeout' and operation='chat';
+    begin
+        perform private.ai_reconcile(gen_random_uuid(),bot,mark,'{"inputTokens":10,"outputTokens":2}','wrong-tenant');
+        raise exception 'Cross-tenant reconciliation succeeded';
+    exception when no_data_found then null; end;
+    perform private.ai_reconcile(tenant,bot,mark,'{"inputTokens":10,"outputTokens":2}','verified-fixture');
+    if not exists(select 1 from private.chat_test_turns where id=mark and actual_tokens=12 and estimated_usd=0.000014)
+       or not exists(select 1 from private.chat_test_turns where parent_turn_id=mark and actual_tokens=0) then
+        raise exception 'Reconciliation failed to settle linked context';
+    end if;
+    begin
+        perform private.ai_reconcile(tenant,bot,mark,'{"inputTokens":0,"outputTokens":0}','duplicate');
+        raise exception 'Duplicate correction succeeded';
+    exception when no_data_found then null; end;
+    update private.chat_test_turns set created_at=clock_timestamp()-interval '2 days'
+        where organization_id='b7222222-2222-4222-8222-222222222222' and status='pending';
+    select sum(charged_usd) into before_stale from private.ai_charges;
+    if private.ai_mark_stale()<>1 or private.ai_mark_stale()<>0 then raise exception 'Stale sweep failed'; end if;
+    if (select sum(charged_usd) from private.ai_charges)<>before_stale then
+        raise exception 'Stale sweep released a potential charge';
+    end if;
+    if has_function_privilege('authenticated','private.ai_mark_stale()','EXECUTE') or
+        has_function_privilege('service_role','private.ai_reconcile(uuid,uuid,uuid,jsonb,text)','EXECUTE') then
+        raise exception 'Unexpected reconciliation grants';
+    end if;
+end $$;
 set local role authenticated;
 select set_config('request.jwt.claim.sub','a7111111-1111-4111-8111-111111111111',true);
 do $$

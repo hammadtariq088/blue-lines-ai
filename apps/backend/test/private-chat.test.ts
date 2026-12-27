@@ -22,11 +22,11 @@ const env = { NODE_ENV: 'test' as const, PORT: 4000, SUPABASE_URL: 'https://exam
     SUPABASE_ANON_KEY: 'public-key-fixture-1234', CORS_ORIGINS: ['http://localhost:3000'] };
 const request = { input: [{ role: 'user' as const, content: 'سلام' }], instructions: 'test instruction', maxOutput: 20 };
 const usage = { input_tokens: 12, output_tokens: 2 };
-const balance = { budget: 100000, accounted: 99000, pending: 1000, finalized: 98000, actual: 90000, remaining: 1000, estimatedUsd: 0.25 };
-const usageSnapshot = { chatbot: balance, projectBudget: 100000, project: null, resetAt: '2026-12-02T00:00:00Z', requestedTokens: 4000 };
+const balance = { budget: 100000, accounted: 99000, pending: 1000, finalized: 98000, actual: 90000, remaining: 1000, unknown: 8000, estimatedUsd: 0.25 };
+const usageSnapshot = { chatbot: balance, knowledge: balance, catalog: balance, monthlyUsd: 10, accountedUsd: 1, monthlyResetAt: '2026-12-01T00:00:00Z', resetAt: '2026-12-02T00:00:00Z' };
 
 function fixture({ provider, member = 'organization_owner', website = true, failure, retrieve, configure, invalidSettings, supportMessage, history = [] }: {
-    provider: ChatProvider; member?: string; website?: boolean; failure?: true | 'project'; retrieve?: Retrieve;
+    provider: ChatProvider; member?: string; website?: boolean; failure?: true | 'daily'; retrieve?: Retrieve;
     configure?: ReturnType<typeof createInternalChat>;
     invalidSettings?: boolean; supportMessage?: string; history?: InputMessage[];
 }) {
@@ -45,8 +45,8 @@ function fixture({ provider, member = 'organization_owner', website = true, fail
     const rpc = vi.fn(async (name: string) => {
         if (name === 'chat_test_usage') return { ...usageSnapshot, requestedTokens: null };
         if (name !== 'chat_test_begin') return null;
-        if (failure === 'project') throw mapChatRpcError('54000', 'chat_test_project_budget_exhausted',
-            JSON.stringify({ ...usageSnapshot, privateText: 'private fixture secret' }));
+        if (failure === 'daily') throw mapChatRpcError('54000', 'ai_chat_daily_tokens',
+            JSON.stringify({ requestedTokens: 4000, retryAt: '2099-12-02T00:00:00Z', privateText: 'private fixture secret' }));
         if (failure) throw mapChatRpcError('54000');
         return { turn, business: 'Example business', history, settings: {
             instructions: 'Only sample facts.', contact: supportMessage ? 'contact@example.invalid' : '',
@@ -54,7 +54,7 @@ function fixture({ provider, member = 'organization_owner', website = true, fail
         } };
     });
     const app = createApp(env, async () => ({ db, userId: actor }), configure ?? (instance => registerInternalChat(
-        instance, provider, { maxOutput: 100, projectLimit: 100000, model: 'mock-model', inputRate: 1, outputRate: 2, timeoutMs: 100,
+        instance, provider, { maxOutput: 100, model: 'mock-model', inputRate: 1, outputRate: 2, timeoutMs: 100,
             knowledge: { model: 'fixture-embedding', threshold: 0.72 } },
         rpc, retrieve,
     )));
@@ -137,15 +137,15 @@ describe('private chat', () => {
         expect(await post(app)).toMatch(/^HTTP\/1.1 429/);
         expect(provider).not.toHaveBeenCalled();
     });
-    it('returns sanitized quota numbers and the reset time on a project denial', async () => {
+    it('returns sanitized quota numbers and the reset time on a daily denial', async () => {
         const provider = vi.fn(successful);
-        const { app } = fixture({ provider, failure: 'project' });
+        const { app } = fixture({ provider, failure: 'daily' });
         const wire = await post(app, true, 'hello');
         expect(wire).toMatch(/^HTTP\/1.1 429/);
-        expect(wire).toContain('remaining project daily budget');
+        expect(wire).toContain('insufficient daily chat');
         expect(wire).toContain('"requestedTokens":4000');
-        expect(wire).toContain('"remaining":1000');
-        expect(wire).toContain('"resetAt":"2026-12-02T00:00:00Z"');
+        expect(wire).toContain('Retry-After:');
+        expect(wire).toContain('"retryAt":"2099-12-02T00:00:00Z"');
         expect(wire).not.toContain('private fixture secret');
         expect(provider).not.toHaveBeenCalled();
     });
@@ -164,7 +164,7 @@ describe('private chat', () => {
             const configure = createInternalChat({
                 ...env, NODE_ENV: 'development', INTERNAL_CHAT_ENABLED: 'true', OPENAI_LIVE_TEST_APPROVED: 'true',
                 SUPABASE_CHAT_RPC_SERVICE_KEY: 'fixture-server-key-not-real', OPENAI_CHAT_MODEL: 'fixture-model',
-                OPENAI_MAX_OUTPUT_TOKENS: 1024, OPENAI_DAILY_TOKEN_BUDGET: 100000,
+                OPENAI_MAX_OUTPUT_TOKENS: 1024,
                 OPENAI_INPUT_USD_PER_MILLION: 1, OPENAI_OUTPUT_USD_PER_MILLION: 1,
             }, provider);
             const { app } = fixture({ provider, configure });
@@ -190,8 +190,8 @@ describe('private chat', () => {
     });
     it('reads scoped usage for administrators and rejects support-only or mismatched site requests', async () => {
         const valid = fixture({ provider: successful });
-        expect(await post(valid.app, true, '', 'usage')).toContain('"project":null');
-        expect(valid.rpc).toHaveBeenCalledWith('chat_test_usage', { tenant: org, site, actor, bot, project_limit: 100000 });
+        expect(await post(valid.app, true, '', 'usage')).toContain('"monthlyUsd":10');
+        expect(valid.rpc).toHaveBeenCalledWith('chat_test_usage', { tenant: org, site, actor, bot, project_limit: null });
         for (const [scope, code] of [[{ member: 'support_agent' }, 403], [{ website: false }, 404]] as const) {
             const denied = fixture({ provider: successful, ...scope });
             expect(await post(denied.app, true, '', 'usage')).toMatch(new RegExp(`^HTTP/1.1 ${code}`));
@@ -301,6 +301,15 @@ describe('private chat', () => {
         expect(provider).not.toHaveBeenCalled();
     });
 
+    it('keeps terminal usage when the provider fails without a usable answer', async () => {
+        const { app, rpc } = fixture({ retrieve: grounded, provider: async function* () {
+            yield { type: 'failed', usage };
+        } });
+        expect(await post(app)).toContain('event: error');
+        expect(rpc).toHaveBeenLastCalledWith('chat_test_finish', expect.objectContaining({
+            result: 'failed', answer: null, usage: expect.objectContaining({ inputTokens: 12, outputTokens: 2, singleAttempt: true }),
+        }));
+    });
     it('sanitizes provider errors and does not persist an assistant reply', async () => {
         const { app, rpc } = fixture({ retrieve: grounded,
             provider: async function* () { yield await Promise.reject(new Error('upstream private detail')); } });

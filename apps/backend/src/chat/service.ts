@@ -79,7 +79,7 @@ export function privateOutputGuard(protectedText: string[], publish: (text: stri
 
 export async function streamReply(
     provider: ChatProvider, request: ChatRequest, signal: AbortSignal,
-    onDelta: (text: string) => Promise<void>,
+    onDelta: (text: string) => Promise<void>, onUsage?: (usage: Usage) => void,
 ) {
     const iterator = provider(request, signal)[Symbol.asyncIterator]();
     let answer = '';
@@ -90,8 +90,13 @@ export async function streamReply(
             const next = await nextEvent(iterator, signal);
             if (next.done) break;
             signal.throwIfAborted();
+            if (next.value.type === 'failed') {
+                onUsage?.(next.value.usage);
+                throw new Error('Model stream did not complete');
+            }
             if (next.value.type === 'done') {
                 usage = next.value.usage;
+                onUsage?.(usage);
                 limited = next.value.limited;
                 break;
             }

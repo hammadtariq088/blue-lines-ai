@@ -17,7 +17,6 @@ type WooEnv = z.infer<typeof wooEnv> & {
     OPENAI_API_KEY?: string;
     OPENAI_EMBEDDING_MODEL?: string;
     OPENAI_EMBEDDING_USD_PER_MILLION?: number;
-    OPENAI_DAILY_TOKEN_BUDGET?: number;
     NODE_ENV: string;
     PRODUCTION_WIDGET_ENABLED?: 'true' | 'false';
 };
@@ -35,8 +34,8 @@ export function checkWooEnv(env: WooEnv, ctx: z.RefinementCtx) {
     }
     if (env.WOOCOMMERCE_EMBEDDINGS_ENABLED === 'true') {
         require('WOOCOMMERCE_EMBEDDINGS_ENABLED', env.WOOCOMMERCE_SYNC_ENABLED === 'true' && env.OPENAI_API_KEY &&
-            env.OPENAI_DAILY_TOKEN_BUDGET && env.OPENAI_EMBEDDING_MODEL === 'text-embedding-3-small' &&
-            env.OPENAI_EMBEDDING_USD_PER_MILLION !== undefined, 'Requires sync, shared AI quota and text-embedding-3-small pricing');
+            env.OPENAI_EMBEDDING_MODEL === 'text-embedding-3-small' &&
+            env.OPENAI_EMBEDDING_USD_PER_MILLION !== undefined, 'Requires sync, text-embedding-3-small pricing');
     }
     if (env.PRODUCTION_WOOCOMMERCE_SHOPPING_ENABLED === 'true') {
         require('PRODUCTION_WOOCOMMERCE_SHOPPING_ENABLED', env.NODE_ENV === 'production' &&

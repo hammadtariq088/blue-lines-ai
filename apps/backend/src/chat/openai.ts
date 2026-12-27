@@ -6,7 +6,7 @@ import type { Env } from '../env.js';
 export type InputMessage = { role: 'user' | 'assistant'; content: string };
 export type Usage = { input_tokens: number; output_tokens: number };
 export type ChatRequest = { instructions: string; input: InputMessage[]; maxOutput: number };
-export type ChatEvent = { type: 'delta'; text: string } | { type: 'done'; usage: Usage; limited: boolean };
+export type ChatEvent = { type: 'delta'; text: string } | { type: 'done'; usage: Usage; limited: boolean } | { type: 'failed'; usage: Usage };
 export type ChatProvider = (request: ChatRequest, signal: AbortSignal) => AsyncIterable<ChatEvent>;
 
 type SDK = { responses: { create(body: {
@@ -14,7 +14,10 @@ type SDK = { responses: { create(body: {
     stream: true; store: false; tools: [];
 }, options: { signal: AbortSignal; maxRetries: number }): Promise<AsyncIterable<unknown>> } };
 
-const usageSchema = z.object({ input_tokens: z.number().int().nonnegative(), output_tokens: z.number().int().nonnegative() });
+const usageSchema = z.object({
+    input_tokens: z.number().int().positive(), output_tokens: z.number().int().nonnegative(),
+    total_tokens: z.number().int().positive().optional(),
+}).refine(u => u.total_tokens === undefined || u.total_tokens === u.input_tokens + u.output_tokens);
 const responseEvent = z.object({
     type: z.string(),
     delta: z.string().optional(),
@@ -36,8 +39,16 @@ export function openAIProvider(client: SDK, model: string): ChatProvider {
             }
             if (event.type === 'response.completed' || event.type === 'response.incomplete') {
                 const limited = event.type === 'response.incomplete';
-                if (!event.response?.usage || (limited && event.response.incomplete_details?.reason !== 'max_output_tokens')) break;
+                if (!event.response?.usage) break;
+                if (limited && event.response.incomplete_details?.reason !== 'max_output_tokens') {
+                    yield { type: 'failed', usage: event.response.usage };
+                    return;
+                }
                 yield { type: 'done', usage: event.response.usage, limited };
+                return;
+            }
+            if (event.type === 'response.failed' && event.response?.usage) {
+                yield { type: 'failed', usage: event.response.usage };
                 return;
             }
             if (event.type === 'error' || event.type === 'response.failed') break;
@@ -59,22 +70,27 @@ export function createOpenAIProvider(env: Env, client = createOpenAIClient(env))
 }
 
 export const EMBEDDING_DIMENSIONS = 1536;
-export type EmbedProvider = (input: string[], signal: AbortSignal) => Promise<{ vectors: number[][]; tokens: number }>;
+export type EmbedProvider = (input: string[], signal: AbortSignal, onUsage?: (tokens: number) => void) => Promise<{ vectors: number[][]; tokens: number }>;
 
-export function embeddingProvider(client: Pick<OpenAI, 'embeddings'>, model: string, { maxRetries = 0 }: { maxRetries?: 0 | 1 } = {}): EmbedProvider {
-    return async (input, signal) => {
+export function embeddingProvider(client: Pick<OpenAI, 'embeddings'>, model: string, { maxRetries = 0 }: { maxRetries?: 0 } = {}): EmbedProvider {
+    return async (input, signal, onUsage) => {
         const response = await client.embeddings.create({
             model, input, dimensions: EMBEDDING_DIMENSIONS, encoding_format: 'float',
         }, { signal, maxRetries });
+        const tokens = response.usage?.prompt_tokens;
+        if (!Number.isSafeInteger(tokens) || tokens <= 0 ||
+            (response.usage.total_tokens !== undefined && response.usage.total_tokens !== tokens)) {
+            throw new KnowledgeDiagnostic('embed', 'EMBEDDING_RESPONSE');
+        }
+        onUsage?.(tokens);
         const rows = [...response.data].sort((a, b) => a.index - b.index);
         if (rows.some(row => Array.isArray(row.embedding) && row.embedding.length !== EMBEDDING_DIMENSIONS)) {
             throw new KnowledgeDiagnostic('embed', 'EMBEDDING_DIMENSIONS');
         }
         if (rows.length !== input.length || rows.some((row, i) => row.index !== i || !Array.isArray(row.embedding) ||
-            row.embedding.some(value => !Number.isFinite(value)) || !row.embedding.some(value => value !== 0)) ||
-            !Number.isSafeInteger(response.usage.prompt_tokens) || response.usage.prompt_tokens < 0) {
+            row.embedding.some(value => !Number.isFinite(value)) || !row.embedding.some(value => value !== 0))) {
             throw new KnowledgeDiagnostic('embed', 'EMBEDDING_RESPONSE');
         }
-        return { vectors: rows.map(row => row.embedding), tokens: response.usage.prompt_tokens };
+        return { vectors: rows.map(row => row.embedding), tokens };
     };
 }

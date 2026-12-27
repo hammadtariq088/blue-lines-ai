@@ -153,16 +153,30 @@ describe('knowledge ingestion and retrieval', () => {
         await expect(embed(['wrong dimension'], signal)).rejects.toMatchObject({ code: 'EMBEDDING_DIMENSIONS' });
     });
 
-    it('reserves the shared budget before calling OpenAI and logs modeled cost', async () => {
+    it('settles reported tokens even if the vectors are unusable', async () => {
+        const fetch = vi.fn<typeof globalThis.fetch>(async () => Response.json({
+            data: [{ index: 0, embedding: [1, 2] }], usage: { prompt_tokens: 7, total_tokens: 7 },
+        }));
+        const client = new OpenAI({ apiKey: 'fixture-key', fetch, maxRetries: 0, logLevel: 'off' });
+        const rpc = vi.fn().mockResolvedValue(ids.source);
+        const meter = meteredEmbeddings({ rpc }, embeddingProvider(client, options.model), { model: options.model, usdPerMillion: 1 });
+        await expect(meter.embed({ tenant: ids.tenant, site: ids.site, bot: ids.bot, actor: ids.actor, thread: ids.thread },
+            ['example'], signal)).rejects.toMatchObject({ code: 'EMBEDDING_DIMENSIONS' });
+        expect(rpc).toHaveBeenLastCalledWith('knowledge_embed_finish', {
+            tenant: ids.tenant, bot: ids.bot, mark: ids.source, usage: expect.objectContaining({ inputTokens: 7, singleAttempt: true }),
+        });
+    });
+
+    it('reserves the chatbot budget before calling OpenAI and logs modeled cost', async () => {
         const rpc = vi.fn().mockResolvedValue(ids.source);
         const provider = vi.fn().mockResolvedValue({ vectors: [vector], tokens: 10 });
-        const meter = meteredEmbeddings({ rpc }, provider, { model: options.model, budget: 10000, usdPerMillion: 1 });
+        const meter = meteredEmbeddings({ rpc }, provider, { model: options.model, usdPerMillion: 1 });
         const scope = { tenant: ids.tenant, site: ids.site, bot: ids.bot, actor: ids.actor, thread: ids.thread };
         await expect(meter.embed(scope, ['word'], signal)).resolves.toEqual([vector]);
         expect(rpc).toHaveBeenNthCalledWith(1, 'knowledge_reserve', expect.objectContaining({ ...scope, mode: 'embedding', amount: 36 }), signal);
         expect(rpc.mock.invocationCallOrder[0]).toBeLessThan(provider.mock.invocationCallOrder[0]);
         expect(rpc).toHaveBeenLastCalledWith('knowledge_embed_finish', {
-            mark: ids.source, usage: { inputTokens: 10, model: options.model, singleAttempt: true, estimatedUsd: 0.00001 },
+            tenant: ids.tenant, bot: ids.bot, mark: ids.source, usage: { inputTokens: 10, model: options.model, singleAttempt: true, estimatedUsd: 0.00001 },
         });
         rpc.mockRejectedValueOnce(new Error('Budget denied'));
         await expect(meter.embed(scope, ['word'], signal)).rejects.toMatchObject({ code: 'RPC_UNAVAILABLE' });
@@ -172,10 +186,10 @@ describe('knowledge ingestion and retrieval', () => {
     it('links RAG context to the chat turn and reserves its overhead once', async () => {
         const rpc = vi.fn().mockResolvedValue(null);
         const provider = vi.fn();
-        const meter = meteredEmbeddings({ rpc }, provider, { model: options.model, budget: 10000, usdPerMillion: 1 });
+        const meter = meteredEmbeddings({ rpc }, provider, { model: options.model, usdPerMillion: 1 });
         const scope = { tenant: ids.tenant, site: ids.site, bot: ids.bot, actor: ids.actor, thread: ids.thread, turn: ids.source };
         await meter.context(scope, 'evidence', signal);
-        expect(rpc).toHaveBeenCalledWith('chat_test_reserve_context', { ...scope, amount: 264, project_limit: 10000 }, signal);
+        expect(rpc).toHaveBeenCalledWith('chat_test_reserve_context', { ...scope, amount: 264, project_limit: null }, signal);
         expect(provider).not.toHaveBeenCalled();
     });
 
@@ -183,7 +197,7 @@ describe('knowledge ingestion and retrieval', () => {
         const rpc = vi.fn().mockResolvedValue(ids.source);
         const provider = vi.fn().mockResolvedValue({ vectors: [vector, vector], tokens: 5 });
         const meter = meteredEmbeddings({ rpc }, provider, {
-            model: options.model, budget: 10000, usdPerMillion: 1, maxRetries: 0,
+            model: options.model, usdPerMillion: 1,
         });
         const scope = { tenant: ids.tenant, site: ids.site, bot: ids.bot, actor: ids.actor, job: ids.source, run: ids.thread };
         await meter.embed(scope, ['a', 'ا'], signal);

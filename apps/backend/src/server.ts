@@ -25,7 +25,7 @@ const embed = features.rag && openAI ? embeddingProvider(openAI, model) : undefi
 let retrieval;
 if (embed && knowledge) {
     const meter = meteredEmbeddings(knowledge, embed, {
-        model, budget: env.OPENAI_DAILY_TOKEN_BUDGET!, usdPerMillion: env.OPENAI_EMBEDDING_USD_PER_MILLION!,
+        model, usdPerMillion: env.OPENAI_EMBEDDING_USD_PER_MILLION!,
     });
     retrieval = createRetrieval(knowledge, meter, model, env.KNOWLEDGE_MIN_SIMILARITY ?? DEFAULT_KNOWLEDGE_MIN_SIMILARITY);
 }

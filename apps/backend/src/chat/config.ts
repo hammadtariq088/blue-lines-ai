@@ -10,7 +10,6 @@ export const chatEnv = z.object({
     OPENAI_CHAT_MODEL: model.optional(),
     OPENAI_EMBEDDING_MODEL: model.optional(),
     OPENAI_MAX_OUTPUT_TOKENS: positiveInt(2048).optional(),
-    OPENAI_DAILY_TOKEN_BUDGET: positiveInt(10_000_000).optional(),
     OPENAI_INPUT_USD_PER_MILLION: z.coerce.number().positive().max(100000).optional(),
     OPENAI_OUTPUT_USD_PER_MILLION: z.coerce.number().positive().max(100000).optional(),
     SUPABASE_CHAT_RPC_SERVICE_KEY: z.string().trim().min(20).optional(),
@@ -23,7 +22,7 @@ export function checkChatEnv(env: z.infer<typeof chatEnv> & { NODE_ENV: string }
     }
     for (const key of [
         'OPENAI_API_KEY', 'OPENAI_CHAT_MODEL', 'OPENAI_EMBEDDING_MODEL', 'OPENAI_MAX_OUTPUT_TOKENS',
-        'OPENAI_DAILY_TOKEN_BUDGET', 'OPENAI_INPUT_USD_PER_MILLION', 'OPENAI_OUTPUT_USD_PER_MILLION', 'SUPABASE_CHAT_RPC_SERVICE_KEY',
+        'OPENAI_INPUT_USD_PER_MILLION', 'OPENAI_OUTPUT_USD_PER_MILLION', 'SUPABASE_CHAT_RPC_SERVICE_KEY',
     ] as const) {
         if (env[key] === undefined) ctx.addIssue({ code: 'custom', path: [key], message: 'Required for private chat tests' });
     }

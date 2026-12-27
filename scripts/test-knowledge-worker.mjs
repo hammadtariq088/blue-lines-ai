@@ -19,7 +19,7 @@ export async function checkKnowledgeWorker(admin, connectionString) {
         [job, run, operation, payload]);
     const cancel = (source, job) => one(caller, 'select public.cancel_knowledge_job($1,$2,$3,$4) value', [tenant, site, source, job]);
     const reserve = (job, run, batch, limit = 100000, requestedTenant = tenant, client = workers[0]) => one(client,
-        'select public.knowledge_reserve_batch($1,$2,$3,$4,$5,$6,100,$7,$8) value',
+        'select public.knowledge_reserve_batch($1,$2,$3,$4,$5,$6,case when $7::int=1 then 100001 else 100 end,$7,$8) value',
         [requestedTenant, site, actor, bot, job, run, limit, batch]);
     const directory = () => one(caller, 'select public.knowledge_directory($1,$2) value', [tenant, site]);
     const makeDue = job => admin.query('update private.knowledge_jobs set available_at=clock_timestamp() where id=$1', [job]);
@@ -120,6 +120,7 @@ export async function checkKnowledgeWorker(admin, connectionString) {
             { inputTokens: 12, singleAttempt: true, model: 'fixture', estimatedUsd: 0.00001 }]);
         const usage = await one(admin, 'select to_jsonb(t) value from private.chat_test_turns t where id=$1', [mark]);
         assert.equal(usage.actual_tokens, 12);
+        assert.equal(usage.category, 'knowledge');
         assert.equal(usage.reserved_tokens, 100);
         assert.equal(await one(admin, 'select count(*)::int value from private.chat_test_turns where chatbot_id=$1', [bot]), 1);
 
@@ -182,6 +183,7 @@ export async function checkKnowledgeWorker(admin, connectionString) {
         assert.equal(indexedWebsite.indexed_chunks, 2);
     } finally {
         await Promise.all(services.map(client => client.end()));
+        await admin.query('delete from private.chat_test_turns where organization_id=$1', [tenant]);
         await admin.query('delete from public.organizations where id in ($1,$2)', [tenant, outsideTenant]);
         await admin.query('delete from auth.users where id in ($1,$2)', [actor, outsideActor]);
         await admin.query('update private.knowledge_queue_settings set enabled=$1,crawl_enabled=$2', [settings.enabled, settings.crawl_enabled]);

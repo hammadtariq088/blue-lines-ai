@@ -1,29 +1,39 @@
-import { aiQuotaSnapshot } from '@blue-lines/shared';
 import { z } from 'zod';
 import { HttpError } from '../http-error.js';
 
 const quotaMessages = new Map<string, string>([
-    ['chat_test_project_budget_exhausted', 'The requested tokens exceed the remaining project daily budget.'],
-    ['chat_test_chatbot_budget_exhausted', 'The requested tokens exceed the remaining chatbot daily budget.'],
-    ['chat_test_both_budgets_exhausted', 'The requested tokens exceed both remaining daily budgets.'],
-    ['knowledge_project_budget_exhausted', 'Retrieval exceeds the remaining project daily budget.'],
-    ['knowledge_chatbot_budget_exhausted', 'Retrieval exceeds the remaining chatbot daily budget.'],
-    ['knowledge_both_budgets_exhausted', 'Retrieval exceeds both remaining daily budgets.'],
+    ['ai_chat_daily_tokens', 'The chatbot has insufficient daily chat and retrieval tokens.'],
+    ['ai_knowledge_daily_tokens', 'The chatbot has insufficient daily knowledge indexing tokens.'],
+    ['ai_catalog_daily_tokens', 'The chatbot has insufficient daily catalog embedding tokens.'],
+    ['ai_chatbot_monthly_usd', 'The chatbot has insufficient monthly spending allowance.'],
+    ['ai_emergency_monthly_usd', 'The global emergency spending limit has been reached. Contact the operator.'],
+    ['ai_policy_missing', 'Ask the operator to configure AI pricing and spending limits.'],
     ['knowledge_embedding_rate_exhausted', 'The chatbot reached its limit of 12 embedding requests per minute.'],
     ['chat_test_rate_limit', 'The chatbot reached its request limit for this minute.'],
-    ['chat_test_conversation_limit', 'This conversation reached its message limit. Start a new test conversation.'],
+    ['widget_rate', 'The widget reached its request limit.'],
+    ['chat_test_conversation_limit', 'This conversation reached its message limit. Start a new conversation.'],
     ['chat_test_thread_limit', 'You reached the limit of 20 open test conversations for this chatbot. Close a test to continue.'],
-    ['chat_test_budget_exhausted', 'The chatbot or project daily budget was exceeded.'],
-    ['chat_test_rate_or_size', 'The chatbot reached its request or conversation limit.'],
 ]);
-const rateDetails = z.object({ limit: z.number().int().min(1).max(10), windowResetAt: z.iso.datetime() });
+const denial = z.object({
+    retryAt: z.iso.datetime().nullish(),
+    windowResetAt: z.iso.datetime().optional(),
+    requestedTokens: z.number().int().positive().optional(),
+    requestedUsd: z.number().nonnegative().optional(),
+    limit: z.number().int().positive().optional(),
+});
 
 export function chatQuotaError(reason?: string, detail?: string) {
-    const message = (reason && quotaMessages.get(reason)) || 'Chat budget, rate, or conversation limit reached';
+    const code = reason && quotaMessages.has(reason) ? reason : 'ai_limit';
     let raw: unknown;
     try { if (detail && detail.length <= 4096) raw = JSON.parse(detail); }
     catch { /* PostgREST may return plain-text details. */ }
-    const quota = aiQuotaSnapshot.safeParse(raw);
-    const rate = reason === 'chat_test_rate_limit' ? rateDetails.safeParse(raw) : undefined;
-    return new HttpError(429, message, quota.success ? { quota: quota.data } : rate?.success ? { rate: rate.data } : undefined);
+    const parsed = denial.safeParse(raw);
+    const data = parsed.success ? parsed.data : undefined;
+    const retryAt = data?.retryAt ?? data?.windowResetAt;
+    const retryAfterSeconds = retryAt ? Math.max(1, Math.ceil((Date.parse(retryAt) - Date.now()) / 1000)) : undefined;
+    const message = quotaMessages.get(code) ?? 'Check the chatbot limits and retry later.';
+    const action = data?.retryAt === null ? ' Reduce the request size or increase the applicable limit.' : '';
+    return new HttpError(code === 'ai_policy_missing' ? 503 : 429, message + action, {
+        code, retryAt, retryAfterSeconds, requestedTokens: data?.requestedTokens, requestedUsd: data?.requestedUsd,
+    });
 }

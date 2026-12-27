@@ -33,5 +33,3 @@ services:
         sync: false
       - key: OPENAI_EMBEDDING_USD_PER_MILLION
         sync: false
-      - key: OPENAI_DAILY_TOKEN_BUDGET
-        sync: false

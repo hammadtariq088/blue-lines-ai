@@ -25,11 +25,7 @@ begin
   chatbot := (public.chat_test_manage(tenant, site, actor, 'create_bot', null, null,
     '{"name":"Private tester","dailyTokens":100000,"requestsPerMinute":1,"instructions":"Test memo","contact":""}'::jsonb)->>'id')::uuid;
   thread := (public.chat_test_manage(tenant, site, actor, 'create_thread', chatbot, null, '{}'::jsonb)->>'id')::uuid;
-  begin
-    perform public.chat_test_begin(tenant, site, actor, chatbot, thread, 'Test', 100, 1);
-    raise exception 'Expected project budget denial';
-  exception when program_limit_exceeded then null; end;
-  turn := (public.chat_test_begin(tenant, site, actor, chatbot, thread, 'Hello', 100, 100000)->>'turn')::uuid;
+  turn := (public.chat_test_begin(tenant, site, actor, chatbot, thread, 'Hello', 100, 1)->>'turn')::uuid;
   begin
     perform public.chat_test_begin(tenant, site, actor, chatbot, thread, 'Duplicate', 100, 100000);
     raise exception 'Expected concurrent request denial';

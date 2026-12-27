@@ -10,7 +10,7 @@ function Balance({ label, balance }: { label: string; balance: AiQuotaSnapshot['
     const cost = new Intl.NumberFormat(undefined, { style: 'currency', currency: 'USD', maximumFractionDigits: 6 });
     const values: [string, string | number][] = [
         ['Daily token budget', balance.budget], ['Verified tokens consumed', balance.actual],
-        ['Pending reserved tokens', balance.pending], ['Finalized accounted tokens', balance.finalized],
+        ['Pending reserved tokens', balance.pending], ['Finalized with unknown usage', balance.unknown],
         ['Remaining tokens', balance.remaining], ['Estimated API cost', cost.format(balance.estimatedUsd)],
     ];
     return <div className="min-w-0 rounded-xl border border-border p-4">
@@ -45,13 +45,14 @@ export function AiUsage({ path, revision }: { path: string; revision: number }) 
         {result && 'error' in result && <LoadError message={result.error} retry={reload}/>}
         {data && <>
             <div className="grid gap-4 md:grid-cols-2">
-                <Balance label="Selected chatbot" balance={data.chatbot}/>
-                {data.project ? <Balance label="Project" balance={data.project}/> :
-                    <div className="rounded-xl border border-border p-4 text-sm">
-                        <h3 className="mb-3 font-semibold">Project</h3>
-                        <p className="text-muted-foreground">Daily token budget <strong className="text-foreground">{data.projectBudget.toLocaleString()}</strong></p>
-                        <p className="mt-2 text-muted-foreground">Project-wide usage and remaining tokens are visible to platform administrators.</p>
-                    </div>}
+                <Balance label="Chat and retrieval" balance={data.chatbot}/>
+                <Balance label="Knowledge indexing" balance={data.knowledge}/>
+                <Balance label="Catalog embeddings" balance={data.catalog}/>
+                <div className="rounded-xl border border-border p-4 text-sm">
+                    <h3 className="mb-3 font-semibold">Monthly spending</h3>
+                    <p>${data.accountedUsd.toFixed(4)} of ${data.monthlyUsd.toFixed(2)} accounted across all activities</p>
+                    <p className="mt-2">Reset {new Date(data.monthlyResetAt).toUTCString()}</p>
+                </div>
             </div>
             <p className="mt-3 text-sm text-muted-foreground">Next UTC reset <time dateTime={data.resetAt}>{new Date(data.resetAt).toUTCString()}</time></p>
             <p className="mt-1 text-xs text-muted-foreground">Verified usage and cost reflect settled provider reports. Unknown usage remains charged at its reservation.</p>
